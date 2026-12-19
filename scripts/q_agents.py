@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """q_agents.py - background-agent feed for the quickshell Q chat panel.
 
-Polls `openclaw tasks list --json --runtime subagent` and writes the panel's
+Polls the gateway session list (`openclaw gateway call sessions.list`) and writes the panel's
 agent list to $XDG_RUNTIME_DIR/q-voice/agents.json:
 
   openclaw tasks --> group by childSessionKey --> one row per agent session,
@@ -33,6 +33,7 @@ import sys
 import threading
 import time
 
+import q_agent_steps
 import q_pickup
 
 POLL_TIMEOUT = 25          # openclaw is a node CLI; a cold start is not instant
@@ -71,19 +72,81 @@ def openclaw_bin():
     return local if os.access(local, os.X_OK) else "openclaw"
 
 
+# The gateway's session status -> the old task-ledger status the rest of this
+# file and q_pickup.py still speak. "killed" maps to cancelled: q_pickup stays
+# silent on those, as it did when Beck stopped an agent himself.
+SESSION_STATUS = {
+    "running": "running",
+    "queued": "queued",
+    "done": "succeeded",
+    "failed": "failed",
+    "timed_out": "timed_out",
+    "killed": "cancelled",
+}
+SPAWN_GRACE_MS = 5 * 60 * 1000   # a session with no status yet this young is still starting
+
+
+def session_task(s, now_ms):
+    """One gateway session row -> the task-shaped dict `openclaw tasks list` gave.
+
+    The session list has no task id, so the id is built from the session key and
+    the run's start time: stable for a run, new when the session runs again."""
+    key = s.get("key")
+    if not isinstance(key, str) or ":subagent:" not in key:
+        return None
+    created = as_ms(s.get("createdAt")) or as_ms(s.get("startedAt"))
+    if created is None or now_ms - created > MAX_AGE_MS:
+        return None
+    started = as_ms(s.get("startedAt"))
+    ended = as_ms(s.get("endedAt"))
+    raw = s.get("status")
+    if raw is None:
+        # never got a run: starting if young or active, otherwise it died at spawn
+        live = s.get("hasActiveRun") or now_ms - created < SPAWN_GRACE_MS
+        status = "queued" if live else "cancelled"
+        if not live:
+            ended = ended or as_ms(s.get("updatedAt"))
+    else:
+        status = SESSION_STATUS.get(raw, raw)
+    return {
+        "taskId": "%s@%d" % (key, started or created),
+        "childSessionKey": key,
+        "requesterSessionKey": s.get("parentSessionKey") or s.get("spawnedBy") or "",
+        # the list doesn't say how a child reports; q_pickup only acts on the
+        # panel's own children, which are always spawned without an announce
+        "deliveryStatus": "not_applicable",
+        "status": status,
+        "label": s.get("label") or s.get("displayName") or "",
+        "agentId": s.get("agentId") or "",
+        "createdAt": created,
+        "startedAt": started,
+        "endedAt": ended,
+        "lastEventAt": as_ms(s.get("lastActivityAt")) or as_ms(s.get("lastInteractionAt")),
+        "error": s.get("lastRunError") or "",
+        "task": "",
+        "progressSummary": "",
+    }
+
+
 def fetch_tasks():
-    """Return the task list, or raise on anything that is not clean JSON."""
+    """Return the task list, or raise on anything that is not clean JSON.
+
+    `openclaw tasks` is gone as of 2026.11.3; the gateway's session list is the
+    source now, adapted back into the same task dicts by session_task()."""
+    params = {"activeMinutes": MAX_AGE_MS // 60000, "limit": 1000, "rowMode": "compact", "excludeCron": True}
     proc = subprocess.run(
-        [openclaw_bin(), "tasks", "list", "--json", "--runtime", "subagent"],
+        [openclaw_bin(), "gateway", "call", "sessions.list", "--json", "--params", json.dumps(params)],
         capture_output=True, text=True, timeout=POLL_TIMEOUT,
     )
     if proc.returncode != 0:
         raise RuntimeError("exit %d: %s" % (proc.returncode, (proc.stderr or proc.stdout or "").strip()[:200]))
     payload = json.loads(proc.stdout)
-    tasks = payload.get("tasks")
-    if not isinstance(tasks, list):
-        raise ValueError("no tasks array in output")
-    return tasks
+    sessions = payload.get("sessions")
+    if not isinstance(sessions, list):
+        raise ValueError("no sessions array in output")
+    now_ms = int(time.time() * 1000)
+    tasks = [session_task(s, now_ms) for s in sessions if isinstance(s, dict)]
+    return [t for t in tasks if t]
 
 
 def as_ms(value):
@@ -160,12 +223,32 @@ def build_agents(tasks, now_ms):
         if run_no > 1:
             row["followup"] = entry["task"]
         row["_sort"] = as_ms(current.get("createdAt")) or 0
+        row["_req"] = current.get("requesterSessionKey") or ""
         agents.append(row)
+
+    # "panel": spawned from a Q panel session, or by an agent that was (the grey progress blips show these)
+    panel = {a["id"] for a in agents if ":openai-user:" in a["_req"]}
+    for _ in range(4):
+        panel |= {a["id"] for a in agents if a["_req"] in panel}
+    for a in agents:
+        a["panel"] = a["id"] in panel
+        a.pop("_req", None)
 
     agents.sort(key=lambda a: a["_sort"], reverse=True)
     for row in agents[:MAX_ENTRIES]:
         row.pop("_sort", None)
     return agents[:MAX_ENTRIES]
+
+
+def add_steps(steps, agents):
+    """Copy each running agent's latest step (q_agent_steps.py, looked up in the background) into its row."""
+    running = [a for a in agents if a["status"] == "running"]
+    steps.observe([(a["id"], a.get("startedAt") or 0) for a in running])
+    for a in running:
+        step, at = steps.get(a["id"])
+        if step:
+            a["step"] = step
+            a["stepAt"] = at
 
 
 def write_if_changed(path, text):
@@ -245,14 +328,20 @@ def main():
         if last is not None:
             mirror.push(last)
     pushed = time.monotonic()
-    pickup = q_pickup.Pickup() if q_pickup.ENABLED and not args.once else None
+    pickup = q_pickup.Pickups() if q_pickup.ENABLED and not args.once else None
     pickup_err = None
+    steps = None
+    if not args.once:
+        steps = q_agent_steps.Steps(openclaw_bin())
+        steps.start()
 
     failing = False
     while True:
         try:
             tasks = fetch_tasks()
             agents = build_agents(tasks, int(time.time() * 1000))
+            if steps:
+                add_steps(steps, agents)
             text = json.dumps({"agents": agents}, ensure_ascii=False) + "\n"
             if text != last:
                 write_if_changed(path, text)

@@ -53,7 +53,7 @@ tailscale
 telegram-desktop
 texlive-basic
 texlive-latexrecommended
-thunar
+nautilus
 tk
 ttf-nerd-fonts-symbols
 ufw

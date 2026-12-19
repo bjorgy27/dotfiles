@@ -1119,8 +1119,8 @@ Scope {
           property int appSelectorRowsPerPage: 5
 
           ShapePath {
-            // deep space under Q Galaxy; a flat theme's stops are all panelDeep
-            fillGradient: SkyGradient { vertical: metrics.isVertical; depth: metrics.crossPct(45) }
+            // flat bar fill (the SkyGradient fill was removed 2026-11-12)
+            fillColor: Theme.colors.skyTop
             strokeColor: "transparent"
 
             startX: 0; startY: 0

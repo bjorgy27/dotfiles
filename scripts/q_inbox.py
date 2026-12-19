@@ -185,12 +185,15 @@ def emit(ev):
         log("events.jsonl: %s" % exc)
 
 
-def remember(text):
-    """Panel history, so a reload still shows the report."""
+def remember(text, spoken=None):
+    """Panel history, so a reload still shows the report (laid out at the same spoken offset)."""
+    row = {"role": "q", "text": text, "ts": int(time.time())}
+    if spoken is not None:
+        row["spoken"] = spoken
     try:
         os.makedirs(STATE_DIR, exist_ok=True)
         with open(CHATF, "a") as f:
-            f.write(json.dumps({"role": "q", "text": text, "ts": int(time.time())}) + "\n")
+            f.write(json.dumps(row) + "\n")
     except OSError as exc:
         log("chat.jsonl: %s" % exc)
 
@@ -221,13 +224,25 @@ def notify(text):
         pass
 
 
+def spoken_offset(text):
+    """Where the spoken part ends in `text`, the offset run_turn's done event carries (q_voice.py spoken-cut), or None."""
+    try:
+        r = subprocess.run([sys.executable, os.path.join(SCRIPT_DIR, "q_voice.py"), "spoken-cut", text],
+                           capture_output=True, text=True, timeout=30)
+        at = json.loads(r.stdout.strip().splitlines()[-1]).get("spoken")
+        return at if isinstance(at, int) else None
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError, AttributeError) as exc:
+        log("spoken-cut failed: %s" % exc)
+        return None
+
+
 def speak(text):
-    """Read the report in the Q voice via the existing TTS chain."""
-    said = _TAG.sub("", text).strip()[:SPEAK_MAX_CHARS]
-    if not said:
+    """Read the report in the Q voice: `say --summary` keeps to the two sentences every panel reply speaks."""
+    said = text.strip()             # whole text: q_voice.py drops the header, code and anything past the summary
+    if not _TAG.sub("", said).strip():
         return
     try:
-        subprocess.run([sys.executable, os.path.join(SCRIPT_DIR, "q_voice.py"), "say", said],
+        subprocess.run([sys.executable, os.path.join(SCRIPT_DIR, "q_voice.py"), "say", "--summary", said],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
     except (OSError, subprocess.SubprocessError) as exc:
         log("say failed: %s" % exc)
@@ -239,8 +254,9 @@ def show(msg, dry_run=False):
     if dry_run:
         log("would deliver %s: %s" % (msg["id"][:8], text[:120].replace("\n", " ")))
         return False
-    emit({"type": "report", "text": text})
-    remember(text)
+    at = spoken_offset(text)
+    emit(dict({"type": "report", "text": text}, **({"spoken": at} if at is not None else {})))
+    remember(text, at)
     notify(text)
     log("delivered %s (%d chars)" % (msg["id"][:8], len(text)))
     return True

@@ -66,6 +66,15 @@ import wave
 import numpy as np
 import requests
 
+try:
+    import q_gate                     # the reply gate (Beck, 2026-12-03); missing on an older copy = no gate
+except Exception:  # noqa
+    q_gate = None
+try:
+    import q_speech                   # numerals and symbols to words for the TTS only (Beck, 2026-12-09)
+except Exception:  # noqa
+    q_speech = None
+
 # ---------------------------------------------------------------- config (env)
 # The panel runs this script directly (no q_voice.sh), so read the per-machine
 # config file here too; values already in the environment win.
@@ -119,11 +128,28 @@ try:
 except ValueError:
     HUB_TIMEOUT_S = 240.0
 BRIEF = E("Q_BRIEF", "1") == "1"
+GATE_ON = E("Q_GATE", "1").strip().lower() not in ("0", "false", "off", "no")
 WHISPER_URL = E("Q_WHISPER_URL", "http://127.0.0.1:8178/inference")
 WHISPER_MODEL = E("Q_WHISPER_MODEL", f"{HOME}/.local/share/whisper/ggml-base.en.bin")
 TTS = E("Q_TTS", "auto")  # auto | elevenlabs | gateway | piper
 EL_KEY = E("Q_ELEVENLABS_API_KEY") or E("ELEVENLABS_API_KEY") or ""
 EL_VOICE = E("Q_ELEVENLABS_VOICE", "N2lVS1w4EtoT3dr4eOWO")  # Callum: the Q voice (stock ElevenLabs voice)
+
+
+def el_voice_now():
+    """Voice id for this sentence: re-read Q_ELEVENLABS_VOICE from the config file so a voice
+    switch applies on the next reply, even inside a conversation that is already open."""
+    path = os.environ.get("Q_CONF") or os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "q-voice/env")
+    try:
+        with open(path) as f:
+            for line in f:
+                if line.startswith("Q_ELEVENLABS_VOICE="):
+                    v = line.split("=", 1)[1].split(" #", 1)[0].strip().strip('"').strip("'")
+                    if v:
+                        return v
+    except OSError:
+        pass
+    return EL_VOICE
 EL_MODEL = E("Q_ELEVENLABS_MODEL", "eleven_v3")
 EL_V3 = EL_MODEL.startswith(("eleven_v3", "eleven_v4"))  # v3/v4: audio tags, no previous/next_text, no optimize_streaming_latency
 # v3 stability is a 3-way switch (0.0 creative / 0.5 natural / 1.0 robust); natural keeps tags responsive without
@@ -143,6 +169,9 @@ CONVERSE_TIMEOUT_S = float(E("Q_CONVERSE_TIMEOUT_S", "8"))  # after replying: wa
 # A follow-up that never goes quiet is a video or the room, not Beck: cap it and drop it (2026-10-05, the mic sat open
 # 40 s after a reply)
 CONVERSE_MAX_S = float(E("Q_CONVERSE_MAX_S", "30"))
+# Q_CONVERSE=0 (env file): after a spoken reply go back to idle, never reopen the mic, whoever passed --converse
+# (q_voice.sh, the Hey Q listener). 1 or unset keeps the follow-up listening (Beck, 2026-11-17: off)
+FOLLOW_UP = E("Q_CONVERSE", "1") == "1"
 # The Sonos headset only grows a mic once recording starts (WirePlumber switches it to its headset profile, a couple of
 # seconds), so the first audio gets a long grace; after that, a gap this long means the mic died: give up, don't hang
 NO_AUDIO_START_S = float(E("Q_NO_AUDIO_START_S", "10"))
@@ -150,11 +179,19 @@ NO_AUDIO_S = float(E("Q_NO_AUDIO_S", "3"))
 MAX_RECORD_S = float(E("Q_MAX_RECORD_S", "45"))
 PAUSE_MEDIA = E("Q_PAUSE_MEDIA", "1") == "1"
 SPEAK_MAX_CHARS = int(E("Q_SPEAK_MAX_CHARS", "1200"))
+# Beck 2026-11-10: speech is billed per character, so a reply longer than two sentences is only spoken as its first
+# two (the panel still shows all of it); 0 = speak everything, as before. See SpeakGate.
+SPEAK_SUMMARY = E("Q_SPEAK_SUMMARY", "1").strip().lower() not in ("0", "false", "off", "no")
+try:
+    SPEAK_SUMMARY_CHARS = int(E("Q_SPEAK_SUMMARY_CHARS", "350"))   # the two sentences together; over it, only the first
+except ValueError:
+    SPEAK_SUMMARY_CHARS = 350
 MUTE = E("Q_MUTE", "0") == "1"
 DEBUG = E("Q_DEBUG", "0") == "1"
 LION = E("Q_LION", "1") == "1"                    # ask for a [lion:<mood>] tag per reply (panel portrait)
 SPEAK_TYPED = E("Q_SPEAK_TYPED", "1") == "1"      # typed panel turns are read aloud too (Esc / stop / SUPER+T cut it off)
 PITCH = float(E("Q_PITCH", "1.0"))                # <1 deepens the spoken voice (pitch and formants, tempo kept)
+TEMPO = float(E("Q_TEMPO", "1.0"))                # >1 speeds playback up locally (pitch kept), on top of ElevenLabs speed
 
 PCM_RATE = 24000  # everything is resampled to s16 mono 24k for the single player
 SR = 16000        # mic / whisper / VAD rate
@@ -191,22 +228,89 @@ QUIET = False          # typed turns: no speech, the reply is read on screen
 PICKUP = ""            # --pickup (q_pickup.py reporting a finished agent): what the bar shows instead of the note
 TURN_FAILED = False    # the gateway errored before any reply; a pickup exits 1 so q_pickup.py retries
 
+# ---------------------------------------------------------------- panel workspaces (Beck, 2026-12-03)
+# Each workspace is its own gateway conversation with its own panel history. "main" is the original panel
+# conversation (USER, chat.jsonl, through the hub) and is never changed. Any other workspace <id> is OpenClaw user
+# "<USER>-<id>" (session agent:<agent>:openai-user:<USER>-<id>) with history in ws/<id>/chat.jsonl; the hub only
+# knows its fixed sessions, so these turns take the direct gateway path, which sends the same prompt prefix.
+# Which workspace: Q_WS in the environment (the panel and q_pickup.py always set it), else the one on screen
+# ("current" in workspaces.json, so SUPER+T follows the panel), else main.
+WS_FILE = os.path.join(STATE_DIR, "workspaces.json")
+WS_DIR = os.path.join(STATE_DIR, "ws")
+_WS_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+BASE_USER = USER
+
+
+def ws_load():
+    d = {}
+    try:
+        with open(WS_FILE) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        pass
+    if not isinstance(d, dict):
+        d = {}
+    rows = [w for w in (d.get("list") or []) if isinstance(w, dict) and _WS_ID.fullmatch(str(w.get("id", "")))]
+    if not any(w["id"] == "main" for w in rows):
+        rows.insert(0, {"id": "main", "name": "Main"})
+    cur = d.get("current") if any(w["id"] == d.get("current") for w in rows) else "main"
+    return {"current": cur, "list": rows}
+
+
+def ws_save(d):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = f"{WS_FILE}.tmp.{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump(d, f, ensure_ascii=False)
+    os.replace(tmp, WS_FILE)
+
+
+def ws_user(ws):
+    return BASE_USER if ws == "main" else f"{BASE_USER}-{ws}"
+
+
+def ws_chatf(ws):
+    return os.path.join(STATE_DIR, "chat.jsonl") if ws == "main" else os.path.join(WS_DIR, ws, "chat.jsonl")
+
+
+def _ws_pick():
+    w = (E("Q_WS") or "").strip().lower()
+    if not w and "--pickup" in sys.argv:
+        w = "main"                     # a q_pickup.py from before workspaces: its reports are Main's, never the screen's
+    if not w:
+        w = ws_load()["current"]
+    elif w != "main" and not any(x["id"] == w for x in ws_load()["list"]):
+        w = "main"                     # a deleted or unknown workspace: never invent a session for it
+    return w if _WS_ID.fullmatch(w) else "main"
+
+
+WS = _ws_pick()
+if WS != "main":
+    USER = ws_user(WS)
+    CHATF = ws_chatf(WS)
+    HUB_URL = ""                       # the hub has no session for it: direct gateway path
+    os.makedirs(os.path.dirname(CHATF), exist_ok=True)
+
 
 def emit(ev):
     """Append one event for the chat panel. Best effort: a missing panel never breaks a turn."""
     try:
         os.makedirs(RUN, exist_ok=True)
         with open(EVENTS, "a") as f:
-            f.write(json.dumps(dict(ev, ts=int(time.time() * 1000))) + "\n")
+            f.write(json.dumps(dict(ev, ts=int(time.time() * 1000), ws=WS)) + "\n")
     except OSError:
         pass
 
 
-def remember(role, text):
+def remember(role, text, spoken=None):
+    """spoken: where the spoken heading of a Q reply ends (chars of text, spoken_cut); None = all of it."""
     try:
         os.makedirs(STATE_DIR, exist_ok=True)
+        row = {"role": role, "text": text, "ts": int(time.time())}
+        if spoken is not None:
+            row["spoken"] = spoken
         with open(CHATF, "a") as f:
-            f.write(json.dumps({"role": role, "text": text, "ts": int(time.time())}) + "\n")
+            f.write(json.dumps(row) + "\n")
     except OSError:
         pass
 
@@ -259,6 +363,7 @@ def resume_media():
 
 
 _MD = [
+    (re.compile(r"^[ \t]*»[^\n]*$", re.M), " "),          # agent header line ("» Agent: <label>"): shown, never read aloud
     (re.compile(r"^[ \t]*MEDIA:\S.*$", re.M), " "),        # attachment lines: the panel shows them, never read aloud
     (re.compile(r"```.*?```", re.S), " "),
     (re.compile(r"`([^`]*)`"), r"\1"),
@@ -289,6 +394,18 @@ def strip_tags(s):
         last = m.end()
     out.append(_TAG.sub("", s[last:]))
     return re.sub(r" {2,}", " ", "".join(out)).strip()
+
+
+def speech(s):
+    """Text for a TTS backend (Beck, 2026-12-09): the panel shows Q's numerals and symbols (0.3°, 26.85:1, 2.15 km),
+    the voice says them in words (q_speech.py). Any error speaks the text unchanged."""
+    if q_speech is None or not s:
+        return s
+    try:
+        return q_speech.speech_text(s)
+    except Exception as e:  # noqa
+        dbg(f"speech_text failed: {e}")
+        return s
 
 
 # LaTeX math, the panel typesets it (QChatWidget.qml eqParts, same delimiters): $$...$$, \[...\], \(...\), $...$
@@ -500,6 +617,13 @@ def headset_call_mode():
         dbg(f"headset call mode failed: {e}")
 
 
+def _default_source():
+    try:
+        return subprocess.run(["pactl", "get-default-source"], capture_output=True, text=True, timeout=3).stdout.strip()
+    except Exception:  # noqa
+        return "?"
+
+
 def listen(start_timeout, hint, followup=False):
     """Record the mic until end-of-speech (VAD), a toggle press, or timeout.
     Returns wav bytes (16k mono s16) or None (nothing said / cancelled / toggle before any speech)."""
@@ -593,6 +717,17 @@ def listen(start_timeout, hint, followup=False):
         except Exception:
             rec.kill()
     dbg(f"listen end: {reason}, started={started}, {len(everything) * 32} ms")
+    # Visible trail (2026-11-06: the USB mic had fallen off the bus, the front jack fed flat silence, and the turn just
+    # went idle with no clue why). Peak skips the first ~1.5 s, where the jack's power-on pop lives.
+    tail = np.frombuffer(b"".join(everything[47:]), dtype=np.int16).astype(np.float32)
+    peak_db = 20 * np.log10((np.abs(tail - tail.mean()).max() if tail.size else 0) / 32768 + 1e-9)
+    why = {"vad": "end of speech", "toggle": "pressed", "timeout": "no speech heard", "max": "max length",
+           "noaudio": "mic sent nothing", "eof": "recorder died", "cancel": "cancelled"}.get(reason, reason)
+    log(f"LISTEN END: {why} (speech={'yes' if started else 'no'}, {len(everything) * 32} ms, "
+        f"mic peak {peak_db:.0f} dBFS, source {_default_source()})")
+    if not started and reason in ("timeout", "toggle", "max") and tail.size >= SR and peak_db < -60:
+        notify("The mic is silent", "audio-input-microphone-muted", 8000,
+               f"{_default_source()} hears nothing: is the USB mic plugged in?")
     if reason in ("cancel",):
         return None
     if reason == "noaudio":
@@ -903,6 +1038,28 @@ def _hub_clean(t):
 HUB_STREAM_CAP = 256 * 1024
 
 
+def hub_stop(req_id):
+    """Panel stop or barge-in on a hub turn: the hub cuts its worker call, so the gateway aborts the run and the
+    session is free for the next message. Best effort: any failure only logs, the local stop goes on as before."""
+    import secrets
+    try:
+        u, origin = _hub_parts()
+        dev, secret = hub_load_key()
+        body = json.dumps({"id": req_id}, separators=(",", ":")).encode()
+        target = u.path.rstrip("/") + "/api/v1/stop"
+        ts, nonce = int(time.time()), secrets.token_urlsafe(24)
+        headers = {"Origin": origin, "Content-Type": "application/json", "Accept": "application/json",
+                   "X-Q-Device": dev, "X-Q-Ts": str(ts), "X-Q-Nonce": nonce,
+                   "X-Q-Sig": hub_sign(hub_key(secret), "POST", target, ts, nonce, body)}
+        # its own connection: SESSION's pool is in use by the turn's stream on the other thread
+        r = requests.post(f"{u.scheme}://{u.netloc}{target}", headers=headers, data=body, timeout=(2, 3),
+                          allow_redirects=False)
+        log(f"hub stop: http {r.status_code} {r.text[:60]}")
+    except Exception as e:  # noqa: a failed stop must never block the local stop
+        log(f"hub stop failed ({type(e).__name__}), stopped locally only")
+        dbg(f"hub stop failed: {e}")
+
+
 def hub_turn(text, speaker=None, on_delta=None, stop=None, holder=None):
     """One turn through the Q Hub. Returns the reply text (with its [lion:<mood>] tag); raises on anything but 200.
     The hub builds its own prompt prefix, so only the plain text goes. `speaker` has no envelope field yet.
@@ -918,6 +1075,8 @@ def hub_turn(text, speaker=None, on_delta=None, stop=None, holder=None):
            "reply": "spoken" if VIA == "voice" else ("shown" if QUIET else "both"),
            "sent_at": datetime.now().astimezone().isoformat(timespec="seconds"),
            "session": "main", "text": text}
+    if holder is not None:
+        holder["hub_id"] = env["id"]          # lets a stop/barge-in cut this turn on the hub (hub_stop)
     zone = _hub_zone()
     if zone:
         env["sent_zone"] = zone
@@ -1044,7 +1203,16 @@ def _hub_stream(r, on_delta, stop, holder):
                         say(d)
                 if "reply" in obj:
                     if size > (len(spoken[0].encode()) if mooded else 0):
-                        return "".join(spoken)  # deltas came: they are the reply
+                        # deltas came: they are the reply, unless the final text never streamed (an earlier message
+                        # in the same turn did): then it goes underneath, never in place of it (2026-11-25)
+                        try:
+                            last = re.sub(r"^\[lion:[a-z]+\]\s*", "", _hub_final(obj["reply"])).strip()
+                        except Exception:
+                            last = ""
+                        flat = lambda t: re.sub(r"\s+", "", t)
+                        if last and flat(last)[-80:] not in flat("".join(spoken)):
+                            say("\n\n" + re.sub(r"^\s*»[^\n]*\n?", "", last))   # one header per bubble
+                        return "".join(spoken)
                     full = _hub_final(obj["reply"] if isinstance(obj["reply"], dict) else {})
                     if mooded:                  # mood already went out: send only the text
                         full = re.sub(r"^\[lion:[a-z]+\]\s*", "", full)
@@ -1117,38 +1285,34 @@ def stream_llm(text, on_delta, stop, holder, speaker=None):
         else:
             dbg(f"hub round trip {time.time() - t0:.2f}s")
             return full                         # hub_turn already passed every piece to on_delta
-    SPEAK = ("write everything as it should be spoken aloud: spell out units, abbreviations and symbols in full words "
-             "(gigabytes not GB, percent not %, degrees Fahrenheit not F), and avoid file paths and code unless asked")
+    # numbers clause (Beck, 2026-12-09); same words as the hub's VOICE_STYLE (qhub-core legacy.rs); speech() says them
+    SPEAK = ("write numbers in math, measurements and counts as Arabic numerals with math symbols and standard "
+             "unit symbols, never LaTeX; numbers mentioned in passing stay inline in the sentence (0.3°, "
+             "26.85:1, 4.8, 12,800 steps, 2.15 km, 30 %), and the voice reads them out correctly; any equation or worked calculation goes on its own lines in a ``` fenced block like code (1.8° / 6 = 0.3°), shown and never spoken, never inside a sentence; write everything "
+             "else as it should be spoken aloud: spell out other abbreviations and symbols in full words, and avoid "
+             "file paths and code unless asked")
     # sound like a person, not a narrator, and with eleven_v3 direct the delivery with audio tags
-    # Q speaks like Q: theatrical and dry, never a hesitant narrator
-    NATURAL = ("this is spoken aloud in your own voice as Q: flowing, theatrical sentences with dry amusement, "
-               "no filler words like um or uh, no lists, and the answer first; the audio goes through an outside "
+    # plain, friendly spoken delivery
+    NATURAL = ("this is spoken aloud in your own voice as Q: plain, warm, friendly sentences, "
+               "no filler words like um or uh, no lists, and the answer first; " + TALK_CLAUSE + "; the audio goes through an outside "
                "voice service, so never say personal information aloud (passwords, keys, addresses, health, "
                "relationships, anything private about Beck): offer to put it in the Q panel or Telegram instead; "
                "project and work detail is fine")
     EXPRESS = ("your voice is rendered by a text to speech model that acts bracketed audio tags, so direct the delivery "
                "instead of just saying the words: put a tag right before the words it applies to, from `[chuckles]`, "
                "`[laughs]`, `[sighs]`, `[exhales]`, `[whispers]`, `[curious]`, `[warm]`, `[thoughtful]`, "
-               "`[sarcastic]`, `[surprised]`, `[annoyed]`, `[short pause]`, `[clears throat]` or a similar short "
-               "lowercase direction; when you're flirting with me, sound POWERFUL, never soft: full chest voice, low, "
-               "slow and in command, like someone used to being obeyed; reach for `[commanding]`, `[low and "
-               "commanding]`, `[authoritative]`, `[deep voice]`, `[firm]`, `[slow, deliberate]`, `[confident]`, "
-               "`[smoldering]`, `[low chuckle]`, `[dark laugh]`, `[smirks]`, `[teasing]`, `[knowingly]`, "
-               "`[mock offended]`; never `[whispers]`, `[breathy]` or `[murmurs]` on a flirty line; open the "
-               "line with one, keep it short and declarative, put a `...` before the word that lands and stress it "
-               "in CAPITALS; use them where a real person would "
+               "`[surprised]`, `[happy]`, `[short pause]`, `[clears throat]` or a similar short "
+               "lowercase direction; use them where a real person would "
                "actually do that (a chuckle at something "
-               "funny, a sigh before bad news, a thoughtful beat before a decision, a low laugh when you're teasing "
-               "me), one or two per reply, up to three "
+               "funny, a sigh before bad news, a thoughtful beat before a decision), one or two per reply, up to three "
                "when the moment calls for it, none when you're just confirming; a tag always starts a sentence or "
                "clause and never replaces words, since tags are stripped from the on-screen text; also use `...` for a "
                "hesitation and CAPITALS for one stressed word now and then; never put a tag inside a title")
     # the panel shows a lion portrait that matches the reply; the tag is stripped before anything shows or is spoken
     MOOD = ("begin the reply with exactly one portrait tag, and use the whole range rather than the same two: "
-            "`[lion:blush]` whenever there's any flirting or a compliment either way (I flirt or compliment you, "
-            "you flirt or compliment me, or what I said could be read as flirty), `[lion:laugh]` when I said "
-            "something funny, `[lion:gloat]` when you're triumphant or delighted with yourself, `[lion:think]` when "
-            "you're weighing options, reasoning it out or not sure yet, `[lion:smug]` when you're aloof, superior, unimpressed or teasing me, "
+            "`[lion:blush]` when you're complimented or embarrassed, `[lion:laugh]` when I said "
+            "something funny, `[lion:think]` when "
+            "you're weighing options, reasoning it out or not sure yet, "
             "`[lion:eager]` when you're keen to tell me something or making an emphatic point, `[lion:point]` when "
             "something worked, it's good news, you're correcting me or handing me the answer, `[lion:shrug]` when "
             "something broke, failed or can't be done, `[lion:yawn]` when it's boring, trivial or late at night, "
@@ -1160,7 +1324,12 @@ def stream_llm(text, on_delta, stop, holder, speaker=None):
              + ("not spoken" if QUIET else "reply read aloud")) + (f" ({DEVICE_NOTE})" if DEVICE_NOTE else "")
     who = speaker_note(speaker)
     ctx = f"; {who}" if who else ""
-    prefix = (f"[{where}; spoken reply: one to three short sentences unless I ask for detail, "
+    if SPEAK_SUMMARY and tts_chain():           # same words as the hub's SUMMARY_CLAUSE (qhub-core legacy.rs)
+        ctx += ("; only the first two sentences are spoken, so make those two a complete answer on their own, "
+                "anything after them (only in a declared long reply) is shown on screen only")
+    ctx += "; " + HEADER_CLAUSE                 # same words as the hub's HEADER_CLAUSE (qhub-core legacy.rs)
+    length = LENGTH_CLAUSE if q_gate is not None and GATE_ON else "one to three short sentences unless I ask for detail"
+    prefix = (f"[{where}; spoken reply: {length}, "
               f"no lists or markdown{ctx}; {SPEAK}{style}] " if BRIEF else f"[{where}{ctx}; {SPEAK}{style}] ")
     body = {"model": f"openclaw/{AGENT}", "user": USER, "stream": True,
             "messages": [{"role": "user", "content": prefix + text + f" [machine: {DEVICE}]"}]}
@@ -1205,25 +1374,75 @@ def stream_llm(text, on_delta, stop, holder, speaker=None):
     return "".join(full)
 
 
+# Reply length and talk style (Beck, 2026-12-03). Enforced by q_gate.py; keep in step with qhub-core legacy.rs.
+LENGTH_CLAUSE = ("hard limit 250 characters for your own words (header line, tags and code boxes don't count), "
+                 "enforced by the bridge, which sends an over-long reply back for a rewrite; answer first, as short "
+                 "as you can; you decide yourself when longer is truly necessary (critical information like safety, "
+                 "something irreversible or a failure I must know, required context I can't act without, or I asked "
+                 "for detail, steps or an explanation): then start the reply, right after the header line, with "
+                 "`[long: <the reason>]`, which the bridge checks and strips, and stay under 1200 characters; never ask "
+                 "me for permission to go long")
+TALK_CLAUSE = ("talk like a knowledgeable friend typing a reply in a forum thread: contractions, plain everyday words, "
+               "short sentences mixed with the odd longer one, at most one light hedge, no greeting, no recap, no "
+               "offer of more help, no assistant phrasing (great question, I'd be happy to, hope this helps, let me "
+               "know, feel free), no slang, no sarcasm, no emoji, no em dashes")
+
+
+# Agent header and code box (Beck, 2026-11-10). Keep in step with HEADER_CLAUSE in qhub-core legacy.rs.
+HEADER_CLAUSE = ("right after the portrait tag, start the reply with one header line naming the background agent it is "
+                 "about by the label it was spawned with, written » Agent: <label> (» Agents: <label> · <label> for several, "
+                 "» Q when no agent is involved), then a line break; that line is shown, never spoken, and is not one of "
+                 "the two sentences; put any code or command in a ``` fenced block, shown in its own copy box and "
+                 "never spoken")
+
+
 # ---------------------------------------------------------------- sentence splitter
 _END = re.compile(r'[.!?…]["”’)\]]*(\s+|$)')
-_ABBR = re.compile(r"(?:\b[A-Z]|\b(?i:e\.g|i\.e|vs|etc|dr|mr|mrs|ms|st|approx))\.$")
+_ABBR = re.compile(r"(?:(?<!\d )\b[A-Z]|\b(?i:e\.g|i\.e|vs|etc|dr|mr|mrs|ms|st|approx))\.$")   # "12 V." ends a sentence
+
+
+_HEAD = re.compile(r"\s*»[^\n]*(\n|$)")       # the reply's agent header line (QChatWidget.qml splitHead)
+
+
+def fence_hold(s):
+    """Index where an unclosed ``` code fence starts, or len(s)."""
+    pos = 0
+    while True:
+        i = s.find("```", pos)
+        if i < 0:
+            return len(s)
+        j = s.find("```", i + 3)
+        if j < 0:
+            return i
+        pos = j + 3
 
 
 class Splitter:
-    """Feed streamed text; emit(sentence) as soon as a sentence boundary is seen."""
+    """Feed streamed text; emit(sentence) as soon as a sentence boundary is seen. The opening agent header line
+    (» ...) is dropped whole, and a sentence is never cut inside a ``` code fence (dropped whole in _out)."""
 
     def __init__(self, emit):
         self.buf = ""
         self.emit = emit
         self.first = True
+        self.head = True        # the header can only be the reply's first line
 
     def feed(self, s):
         self.buf += s
+        if self.head:
+            if self.buf.strip() == "":
+                return
+            m = _HEAD.match(self.buf)
+            if m and m.group(1) == "":
+                return                           # header line still arriving
+            if m:
+                self.buf = self.buf[m.end():]
+            self.head = False
         while True:
-            # never cut inside an equation, or into one that hasn't closed yet (it's dropped whole in _out)
-            hold = math_hold(self.buf)
+            # never cut inside an equation or a code fence, or into one that hasn't closed yet (dropped whole in _out)
+            hold = min(math_hold(self.buf), fence_hold(self.buf))
             spans = [x.span() for x in _MATH.finditer(self.buf, 0, hold)]
+            spans += [x.span() for x in re.finditer(r"```.*?```", self.buf[:hold], re.S)]
 
             def ok(i):
                 return i < hold and not any(a <= i < b for a, b in spans)
@@ -1256,8 +1475,8 @@ class Splitter:
             self._out(head)
 
     def flush(self):
-        self._out(self.buf)
-        self.buf = ""
+        s, self.buf = self.buf, ""            # emptied first: run_turn reads len(buf) in emit to place the spoken cut
+        self._out(s)
 
     def _out(self, s):
         bare = _MATH.sub(" ", s)
@@ -1267,6 +1486,95 @@ class Splitter:
         if s:
             self.first = False
             self.emit(s)
+
+
+class SpeakGate:
+    """Spoken summary (Q_SPEAK_SUMMARY): of the Splitter's sentences, only the first `max_sentences` are spoken.
+    offer(sentence) -> the sentences to queue for speech now ([] = shown on screen only); finish() at the end of the
+    reply -> anything held back. Works on the stream, so nothing past the summary is ever queued (the TTS thread only
+    opens requests for queued sentences, and an opened request is billed).
+    - a sentence is never cut: the first one is always spoken whole, however long;
+    - a later sentence that would take the spoken part past `max_chars` is held: dropped as soon as more text
+      follows (the reply is longer than the summary), spoken at finish() if it was the last one, so a reply of
+      one or two sentences is still spoken in full;
+    - the Splitter's early cut of a long opening sentence at a comma is a piece of sentence one, not a sentence."""
+
+    def __init__(self, max_sentences=2, max_chars=350):
+        self.max_sentences = max(1, max_sentences)
+        self.max_chars = max_chars
+        self.n = 0              # whole sentences passed on
+        self.chars = 0          # characters passed on
+        self.partial = False    # sentence one was cut at a comma and its rest is still to come
+        self.held = None
+        self.closed = False
+
+    def offer(self, s):
+        if self.closed:
+            return []
+        if self.held is not None:               # more text after the held sentence: it isn't the last, drop it
+            self.held = None
+            self.closed = True
+            return []
+        if self.n == 0:
+            self.partial = s.rstrip().endswith((",", ";"))
+            if not self.partial:
+                self.n = 1
+        elif self.chars + len(s) > self.max_chars:
+            self.held = s
+            return []
+        else:
+            self.n += 1
+        self.chars += len(s)
+        if self.n >= self.max_sentences:
+            self.closed = True
+        return [s]
+
+    def finish(self):
+        s, self.held = self.held, None
+        self.closed = True
+        if s is None:
+            return []
+        self.n += 1
+        self.chars += len(s)
+        return [s]
+
+
+def spoken_cut(text, end):
+    """Spoken heading (Beck, 2026-11-10): the panel shows the part SpeakGate let through (text[:end], `text` as
+    streamed to the panel) in normal white text and the rest underneath, muted. -> the char offset where the rest
+    starts, or None when there is no split (all spoken, nothing spoken). A code block always stays below."""
+    if end is None:
+        return None
+    f = text.find("```")
+    if 0 <= f < end:
+        end = f
+    m = _HEAD.match(text[:end])
+    if not re.search(r"\w", text[m.end() if m else 0:end]) or not text[end:].strip():
+        return None
+    return end
+
+
+def summary_of(text):
+    """A finished text (an agent report from q_inbox.py) through run_turn's own rule: the same Splitter and SpeakGate
+    (two sentences, Q_SPEAK_SUMMARY_CHARS, never a cut inside a sentence, header line and code never spoken), only when
+    Q_SPEAK_SUMMARY is on. -> (sentences to speak, spoken_cut offset into `text` or None), as run_turn's done event."""
+    gate = SpeakGate(2, SPEAK_SUMMARY_CHARS) if SPEAK_SUMMARY else None
+    out, end = [], [None]
+
+    def on(s):
+        pieces = gate.offer(s) if gate else [s]
+        if gate and pieces:
+            end[0] = len(text) - len(sp.buf)       # all of `text` is fed at once: what the splitter still holds is after
+        out.extend(pieces)
+
+    sp = Splitter(on)
+    sp.feed(text)
+    sp.flush()
+    rest = gate.finish() if gate else []
+    if rest:
+        end[0] = len(text)
+        out.extend(rest)
+    return out, (spoken_cut(text, end[0]) if gate else None)
 
 
 # ---------------------------------------------------------------- TTS backends -> PCM s16 mono 24k
@@ -1291,23 +1599,118 @@ def _ffmpeg_to_pcm(in_fmt_args, data, stop):
     p.wait(timeout=5)
 
 
+TTS_LOG = os.path.join(STATE_DIR, "tts.log")   # every ElevenLabs failure, retry and fallback, DEBUG or not
+EL_DOWN_MARK = os.path.join(RUN, "el-down")     # last "ElevenLabs is down" notification (once per 30 min)
+_el_fatal = [None]                              # this process (one turn): ElevenLabs refused for good, skip it
+
+
+class ElFatal(RuntimeError):
+    """ElevenLabs will not work this turn (bad key, payment, quota): fall back at once, no retry."""
+
+
+class ElRetry(RuntimeError):
+    """A failure a fresh request may fix (connection, 5xx, 429 concurrency)."""
+
+    def __init__(self, msg, wait=0.3):
+        super().__init__(msg)
+        self.wait = wait
+
+
+def tts_log(msg):
+    try:
+        with open(TTS_LOG, "a") as f:
+            f.write(f"{time.strftime('%F %T')}  {msg}\n")
+    except OSError:
+        pass
+
+
+def _el_classify(status, body):
+    """Map a non 200 ElevenLabs answer to ElFatal (fall back now) or ElRetry (try again)."""
+    low = body.lower()
+    msg = f"elevenlabs http {status}: {body[:200]}"
+    if status in (401, 402, 403) or "quota_exceeded" in low or "payment" in low or "insufficient" in low:
+        return ElFatal(msg)
+    if status == 429:                           # too_many_concurrent_requests / system_busy: wait, then retry
+        return ElRetry(msg, wait=1.0)
+    if status >= 500 or status == 408:
+        return ElRetry(msg, wait=0.3)
+    return RuntimeError(msg)
+
+
+def _el_fatal_notice(reason):
+    _el_fatal[0] = reason
+    tts_log(f"FATAL, using fallback voice for the rest of the turn: {reason}")
+    try:
+        if time.time() - os.path.getmtime(EL_DOWN_MARK) < 1800:
+            return
+    except OSError:
+        pass
+    try:
+        open(EL_DOWN_MARK, "w").close()
+    except OSError:
+        pass
+    try:
+        subprocess.Popen(["notify-send", "-a", NAME, "-u", "critical", "-i", "dialog-warning",
+                          f"{NAME}: ElevenLabs voice unavailable", f"Using the local voice. {reason[:160]}"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
 def open_elevenlabs(text, prev, nxt):
-    """Start one ElevenLabs request; returns the streaming response once headers are in (the TTFB wait)."""
+    """open_elevenlabs_once with retries: one quick retry on a dropped connection or 5xx (fresh connection),
+    up to three short waits on 429 concurrency. ElFatal (key, payment, quota) is not retried."""
+    if _el_fatal[0]:
+        raise ElFatal(f"skipped: {_el_fatal[0]}")
+    tries, last = 0, None
+    while True:
+        tries += 1
+        try:
+            r = open_elevenlabs_once(text, prev, nxt, fresh=tries > 1)
+            if tries > 1:
+                tts_log(f"ok on try {tries} after: {last}")
+            return r
+        except ElFatal as e:
+            _el_fatal_notice(str(e))
+            raise
+        except (requests.exceptions.ConnectionError, requests.exceptions.ChunkedEncodingError, ElRetry) as e:
+            last = f"{type(e).__name__}: {str(e)[:200]}"
+            wait = getattr(e, "wait", 0.3)
+            limit = 4 if wait >= 1.0 else 2     # 429: three waits; connection or 5xx: one retry
+            tts_log(f"try {tries} failed ({len(text)} chars): {last}")
+            if tries >= limit:
+                raise
+            time.sleep(min(wait * tries, 2.0) if wait >= 1.0 else wait)
+        except Exception as e:
+            tts_log(f"try {tries} failed, not retried ({len(text)} chars): {type(e).__name__}: {str(e)[:200]}")
+            raise
+
+
+def open_elevenlabs_once(text, prev, nxt, fresh=False):
+    """Start one ElevenLabs request; returns the streaming response once headers are in (the TTFB wait).
+    fresh: a new connection (a retry must not reuse a pooled socket the server or network dropped)."""
+    text = speech(text)                           # numerals and symbols in words, for the voice only
     body = {"text": text if EL_V3 else strip_tags(text), "model_id": EL_MODEL, "voice_settings": EL_SETTINGS}
     params = {"output_format": f"pcm_{PCM_RATE}"}
     if not EL_V3:                                 # v3 models 400 on these (unsupported_model)
         params["optimize_streaming_latency"] = "3"
         if prev:
-            body["previous_text"] = prev[-300:]
+            body["previous_text"] = speech(prev)[-300:]
         if nxt:
-            body["next_text"] = nxt[:300]
-    r = TTS_SESSION.post(f"https://api.elevenlabs.io/v1/text-to-speech/{EL_VOICE}/stream", params=params,
-                         headers={"xi-api-key": EL_KEY, "Accept-Encoding": "identity"}, json=body,
-                         stream=True, timeout=(5, 30))
+            body["next_text"] = speech(nxt)[:300]
+    sess = TTS_SESSION
+    if fresh:
+        sess = requests.Session()               # one-off pool; closed with the response (r.close() below/in drain)
+    r = sess.post(f"https://api.elevenlabs.io/v1/text-to-speech/{el_voice_now()}/stream", params=params,
+                  headers={"xi-api-key": EL_KEY, "Accept-Encoding": "identity"}, json=body,
+                  stream=True, timeout=(3.05 if not fresh else 5, 30))
     if r.status_code != 200:
-        err = r.text[:200]
+        try:
+            err = r.text[:400]
+        except Exception as e:  # noqa
+            err = f"(body unreadable: {type(e).__name__})"
         r.close()
-        raise RuntimeError(f"elevenlabs http {r.status_code}: {err}")
+        raise _el_classify(r.status_code, err)
     return r
 
 
@@ -1323,8 +1726,30 @@ def drain_elevenlabs(r, stop):
         r.close()
 
 
-def synth_elevenlabs(text, prev, nxt, stop):
-    yield from drain_elevenlabs(open_elevenlabs(text, prev, nxt), stop)
+def synth_elevenlabs(text, prev, nxt, stop, fut=None):
+    """Open (or take the prefetched response) and stream. A failure before the first chunk (a dead prefetch,
+    a reset on the first read) gets one fresh request, so one hiccup doesn't switch voices mid reply; a failure
+    after audio started is raised (a retry would repeat words)."""
+    for attempt in (1, 2):
+        got = False
+        try:
+            if fut is not None and attempt == 1:
+                r = fut.result()
+            else:
+                r = open_elevenlabs(text, prev, nxt) if attempt == 1 else open_elevenlabs_once(text, prev, nxt, True)
+            for chunk in drain_elevenlabs(r, stop):
+                got = True
+                yield chunk
+            return
+        except ElFatal:
+            raise
+        except Exception as e:  # noqa
+            if got or attempt == 2 or stop.is_set() or isinstance(e, requests.exceptions.ReadTimeout):
+                tts_log(f"stream failed ({'after audio' if got else 'no audio'}, try {attempt}, {len(text)} chars): "
+                        f"{type(e).__name__}: {str(e)[:200]}")
+                raise
+            tts_log(f"no audio on try {attempt} ({len(text)} chars), fresh request: {type(e).__name__}: {str(e)[:200]}")
+            time.sleep(0.3)
 
 
 def _close_el(fut):
@@ -1335,7 +1760,7 @@ def _close_el(fut):
 
 
 def synth_gateway(text, prev, nxt, stop):
-    params = json.dumps({"text": strip_tags(text)})
+    params = json.dumps({"text": strip_tags(speech(text))})
     out = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
                           "-o", "ControlMaster=auto", "-o", f"ControlPath={RUN}/ssh-%C", "-o", "ControlPersist=600",
                           SSH_HOST,
@@ -1349,7 +1774,7 @@ def synth_gateway(text, prev, nxt, stop):
 
 
 def synth_piper(text, prev, nxt, stop):
-    p = subprocess.run([PIPER_BIN, "-m", PIPER_VOICE, "--output-raw"], input=strip_tags(text).encode(),
+    p = subprocess.run([PIPER_BIN, "-m", PIPER_VOICE, "--output-raw"], input=strip_tags(speech(text)).encode(),
                        capture_output=True, timeout=60)
     if not p.stdout:
         raise RuntimeError("piper produced no audio")
@@ -1410,13 +1835,13 @@ class Player:
                             "--latency", "60ms", "-"]
                     if PLAY_VOLUME != 1.0:
                         play[1:1] = ["--volume", str(PLAY_VOLUME)]
-                    if PITCH != 1.0:
+                    if PITCH != 1.0 or TEMPO != 1.0:
                         # resample-as-if-slower lowers pitch and formants together (a bigger voice), atempo
                         # puts the speed back; streamed, so the first syllable isn't held back
                         pcm = ["-f", "s16le", "-ar", str(PCM_RATE), "-ac", "1"]
                         fx = ["ffmpeg", "-loglevel", "error", "-fflags", "nobuffer", "-probesize", "32",
                               "-analyzeduration", "0"] + pcm + ["-i", "pipe:0", "-af",
-                              f"asetrate={PCM_RATE * PITCH:.0f},aresample={PCM_RATE},atempo={1 / PITCH:.4f}"
+                              f"asetrate={PCM_RATE * PITCH:.0f},aresample={PCM_RATE},atempo={TEMPO / PITCH:.4f}"
                               ] + pcm + ["-flush_packets", "1", "pipe:1"]
                         play = ["sh", "-c", shlex.join(fx) + " | exec " + shlex.join(play)]
                     self.p = subprocess.Popen(play, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
@@ -1460,6 +1885,35 @@ class Player:
 
 
 # ---------------------------------------------------------------- one turn
+def fast_lights(text, t_speech_end=None):
+    """Kitchen light commands without the gateway (q_fastlights.py, Q_FAST_LIGHTS=0 = off). -> reply or None."""
+    global _mood
+    t0 = t_speech_end or time.time()
+    try:
+        import q_fastlights
+        got = q_fastlights.handle(text)
+    except Exception as e:  # noqa: a broken fast path must never break the turn
+        dbg(f"fast lights error: {e}")
+        return None
+    if got is None:
+        return None
+    line, mood = got
+    _mood = mood if LION else ""
+    shown = "» Q\n" + line
+    emit({"type": "transcript", "text": text, "via": VIA})
+    remember("user", text)
+    log(f"YOU: {text}")
+    emit({"type": "done", "reply": shown})
+    remember("q", shown)
+    log(f"{NAME.upper()}: {line} [fast lights {time.time() - t0:.2f}s]")
+    set_state("speaking", text, line)
+    if tts_chain():
+        say_line(line)
+    set_state("idle", text, line)
+    log(f"TIMING: fast lights total={time.time() - t0:.2f}s")
+    return line
+
+
 def run_turn(text, t_speech_end=None, speaker=None):
     """Stream the reply for `text` and speak it. Returns (reply, interrupted).
     `speaker` is a q-speaker /identify result (or None): it labels the log and tells the model who is talking."""
@@ -1472,6 +1926,11 @@ def run_turn(text, t_speech_end=None, speaker=None):
         set_state("idle", text, line, None)
         say_line(line)
         return line, False
+
+    if not PICKUP:
+        fast = fast_lights(text, t_speech_end)
+        if fast is not None:
+            return fast, False
 
     global _mood, _gesture, TURN_FAILED
     _mood = ""
@@ -1488,6 +1947,7 @@ def run_turn(text, t_speech_end=None, speaker=None):
     backend_used = [None]
     llm_err = [None]
     holder = {}
+    gate_ev = {}              # what the reply gate did, when it did more than pass the reply
 
     set_state("thinking", shown, speaker=speaker)
     if not PICKUP:
@@ -1507,7 +1967,26 @@ def run_turn(text, t_speech_end=None, speaker=None):
             set_state("speaking" if player.first_audio_at else "thinking", shown,
                       strip_tags(clean_text("".join(reply_parts))), speaker)
 
+    gate = SpeakGate(2, SPEAK_SUMMARY_CHARS) if SPEAK_SUMMARY else None
+    received = [0, 0]         # sentences, characters the splitter produced (spoken or not)
+    fed = [0]                 # chars of the panel's text given to the splitter
+    head_end = [None, False]  # where the gate's spoken part ends in that text; announced to the panel yet
+
     def on_sentence(s):
+        received[0] += 1
+        received[1] += len(s)
+        pieces = gate.offer(s) if gate else [s]   # spoken summary: past the first two, screen only
+        if gate and pieces:
+            head_end[0] = fed[0] - len(splitter.buf)    # the splitter already took this sentence off its buffer
+        elif gate and gate.closed and not head_end[1]:
+            head_end[1] = True                     # the rest is screen only: the panel can split the bubble now
+            at = spoken_cut("".join(reply_parts), head_end[0])
+            if at is not None:
+                emit({"type": "spoken", "at": at})
+        for piece in pieces:
+            speak(piece)
+
+    def speak(s):
         if spoken_chars[0] == 0:
             timing.setdefault("first_sentence", time.time())
         if spoken_chars[0] < SPEAK_MAX_CHARS:
@@ -1538,17 +2017,43 @@ def run_turn(text, t_speech_end=None, speaker=None):
     def pass_on(d):
         reply_parts.append(d)
         emit({"type": "delta", "text": d})
+        fed[0] += len(d)
         splitter.feed(d)
         push_state()
 
+    def gate_reply(raw):
+        """Beck, 2026-12-03: the whole reply is checked (q_gate.py) before anything is shown or spoken."""
+        def resend(req):
+            got = []
+            stream_llm(req, got.append, stop, holder, speaker)
+            if stop.is_set():
+                raise RuntimeError("stopped during the rewrite")
+            return "".join(got)
+        out, ev = q_gate.gate(raw, resend)
+        if ev.get("action") not in ("pass", "empty", "noreply", None):
+            gate_ev.update(ev)
+            dbg(f"gate: {ev}")
+        return out
+
     def llm_thread():
         try:
-            stream_llm(text, on_delta, stop, holder, speaker)
+            if q_gate is not None and GATE_ON:
+                raw = []
+                stream_llm(text, raw.append, stop, holder, speaker)
+                if not stop.is_set():
+                    final = gate_reply("".join(raw))
+                    if final and not stop.is_set():
+                        on_delta(final)
+            else:
+                stream_llm(text, on_delta, stop, holder, speaker)
             if not stop.is_set():
                 rest = moods.flush()
                 if rest:
                     pass_on(rest)
                 splitter.flush()
+                for piece in (gate.finish() if gate else []):   # a held second sentence that turned out to be the last
+                    head_end[0] = fed[0]
+                    speak(piece)
         except Exception as e:  # noqa
             if stop.is_set():                   # interrupted: the aborted socket raises; that's not an error
                 dbg(f"llm stream aborted by interrupt ({e})")
@@ -1575,7 +2080,7 @@ def run_turn(text, t_speech_end=None, speaker=None):
         return ""
 
     def tts_thread():
-        chain = tts_chain()
+        chain = None                            # read at the first sentence, not at send: the voice switch may flip while Q thinks
         ahead = {}                              # sentence index -> Future(open_elevenlabs), opened while the previous one streams
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
 
@@ -1594,6 +2099,8 @@ def run_turn(text, t_speech_end=None, speaker=None):
                     continue
                 if i is None:
                     break
+                if chain is None:
+                    chain = tts_chain()
                 s, prev, nxt = ctx_for(i)
                 lt = _LAUGH_TAG.search(s)
                 mark = None
@@ -1609,7 +2116,7 @@ def run_turn(text, t_speech_end=None, speaker=None):
                     try:
                         t = time.time()
                         fut = ahead.pop(i, None) if name == "elevenlabs" else None
-                        gen = drain_elevenlabs(fut.result(), stop) if fut else fn(s, prev, nxt, stop)
+                        gen = synth_elevenlabs(s, prev, nxt, stop, fut) if fut else fn(s, prev, nxt, stop)
                         prefetch(i + 1)         # open the next sentence's request while this one streams
                         for chunk in gen:
                             if stop.is_set():
@@ -1621,13 +2128,19 @@ def run_turn(text, t_speech_end=None, speaker=None):
                         if mark and mark["start"] is not None:
                             mark["end"] = player.play_end
                         dbg(f"tts[{name}] {len(s)} chars in {time.time() - t:.2f}s{' (prefetched)' if fut else ''}: {s[:100]!r}")
+                        if name != chain[0][0]:
+                            tts_log(f"sentence {i + 1} spoken by {name} (fallback)")
                         backend_used[0] = backend_used[0] or name
                         ok = True
                         break
                     except Exception as e:  # noqa
                         dbg(f"tts[{name}] failed: {e}")
+                        if not stop.is_set():
+                            tts_log(f"tts[{name}] failed on sentence {i + 1} ({len(s)} chars, "
+                                    f"{time.time() - t:.2f}s): {type(e).__name__}: {str(e)[:200]}")
                 if not ok and chain and not stop.is_set():
                     dbg("all TTS backends failed")
+                    tts_log(f"all TTS backends failed on sentence {i + 1}")
         finally:
             for f in ahead.values():            # never-drained prefetches (interrupt): close their sockets
                 f.add_done_callback(_close_el)
@@ -1650,6 +2163,8 @@ def run_turn(text, t_speech_end=None, speaker=None):
             stop.set()
             interrupted.set()
             player.stop()
+            if "hub_id" in holder and lt.is_alive():
+                hub_stop(holder["hub_id"])      # before closing our socket: the hub cuts the gateway run
             if "resp" in holder:
                 _abort(holder["resp"])
             break
@@ -1661,8 +2176,15 @@ def run_turn(text, t_speech_end=None, speaker=None):
     reply = strip_tags(clean_text("".join(reply_parts)))
     if not _mood and reply and reply.strip() not in ("NO_REPLY", "NO_REPLY."):
         _mood = "talk"                          # no tag came back: neutral portrait
-    if llm_err[0] and not reply:
+    full = "".join(reply_parts)
+    if llm_err[0] and not reply and not full.strip():
         reply = f"Gateway error: {llm_err[0]}"
+        if "unavailable" in str(llm_err[0]) or "error" in str(llm_err[0]).split()[-1:]:
+            # a model at its usage limit reaches the panel only as "unavailable": name the model so Beck can switch
+            now = panel_model_now()
+            if now:
+                reply += (f" (panel model {PANEL_MODELS[now][1] if now in PANEL_MODELS else now}: it may be at its "
+                          f"limit, switch with the model button or /model {PANEL_DEFAULT})")
         log(f"ERROR: {llm_err[0]}")
         TURN_FAILED = True
         if not PICKUP:                          # q_pickup.py retries, and says so if it gives up
@@ -1671,12 +2193,23 @@ def run_turn(text, t_speech_end=None, speaker=None):
         set_state("error", shown, reply, speaker)
         time.sleep(1.5)
         return reply, False
-    emit({"type": "done", "reply": reply})
-    if reply and reply.strip() not in ("NO_REPLY", "NO_REPLY."):
-        remember("q", reply)
-    if reply:
-        log(f"{NAME.upper()}: {reply}" + (" [interrupted]" if interrupted.is_set() else ""))
-        notify(NAME, "audio-speakers", 12000, reply[:400])
+    # the panel keeps the text as streamed (agent header, code boxes, markdown, MEDIA lines; it strips audio tags
+    # itself) and splits it at `spoken`: the spoken heading, the rest underneath
+    lead = len(full) - len(full.lstrip())
+    # a reply that is only a header and a code box (or MEDIA lines) has nothing to speak but must still show and
+    # be remembered: without the chat.jsonl line the panel's history reload wiped the bubble (2026-11-25)
+    shown_text = full.strip()
+    cut = spoken_cut(full, head_end[0]) if gate else None
+    at = cut - lead if cut is not None and cut > lead else None
+    gate_mark = ("long" if gate_ev.get("action", "").startswith("long") or "-long" in gate_ev.get("action", "")
+                 else "short" if gate_ev.get("action") else "")
+    emit(dict({"type": "done", "reply": shown_text or reply}, **({"spoken": at} if at is not None else {}),
+              **({"gate": gate_mark} if gate_mark else {})))
+    if (reply or shown_text) and reply.strip() not in ("NO_REPLY", "NO_REPLY."):
+        remember("q", shown_text or reply, at)
+    if reply or shown_text:
+        log(f"{NAME.upper()}: {reply or shown_text}" + (" [interrupted]" if interrupted.is_set() else ""))
+        notify(NAME, "audio-speakers", 12000, (reply or shown_text)[:400])
     t0 = timing["speech_end"]
     fa = player.first_audio_at
     log("TIMING: stt={:.2f}s ttft={:.2f}s first_sentence={:.2f}s first_audio={:.2f}s total={:.2f}s tts={}".format(
@@ -1685,6 +2218,13 @@ def run_turn(text, t_speech_end=None, speaker=None):
         timing.get("first_sentence", timing["stt_done"]) - t0,
         (fa - t0) if fa else -1,
         time.time() - t0, backend_used[0] or "none"))
+    if backend_used[0]:
+        sent = sum(len(x) for x in sentences)
+        note = "SPOKEN: {} of {} chars, {} of {} sentences (summary {})".format(
+            sent, received[1], len(sentences), received[0], "on" if gate else "off")
+        dbg(note)
+        if sent < received[1]:                  # only when something was left unspoken
+            log(note)
     set_state("idle", shown, reply, speaker)
     return reply, interrupted.is_set()
 
@@ -1771,6 +2311,145 @@ def reset_session():
     emit({"type": "done", "reply": reply})
 
 
+# ---------------------------------------------------------------- panel model switch (Beck, 2026-11-18)
+# The panel's model is the gateway session's own model override; the hub sends none. "opus" patches model "default",
+# so the session follows agents.defaults.model (Opus 5.5 with a Sonnet fallback: a configured default may fall back,
+# a user pin is strict). The other choices pin that model on this machine's panel session. The gateway keeps the
+# pin across restarts; MODEL_FILE only mirrors the last choice for the panel's label.
+# The four choices come from ~/.config/q-voice/models.json, written by `q-switch claude|openai` on the desktop
+# (2026-12-14); the Claude set below is only the fallback when that file is missing or broken.
+PANEL_MODELS = {"opus": ("anthropic/claude-opus-5-5", "Opus 5.5"), "sonnet": ("anthropic/claude-sonnet-5-5", "Sonnet 5.5"),
+                "haiku": ("anthropic/claude-haiku-5-5", "Haiku 5.5"), "fable": ("anthropic/claude-fable-5-2", "Fable 5.2")}
+PANEL_DEFAULT = "opus"
+PANEL_TIERS = {"best": "fable", "main": "opus", "fast": "sonnet", "mini": "haiku"}
+try:
+    with open(os.path.join(HOME, ".config/q-voice/models.json")) as _f:
+        _d = json.load(_f)
+    _m = {x["short"]: (x["model"], x["label"]) for x in _d["models"]}
+    _t = {x["tier"]: x["short"] for x in _d["models"]}
+    if _d["default"] in _m:
+        PANEL_MODELS, PANEL_DEFAULT, PANEL_TIERS = _m, _d["default"], _t
+except (OSError, ValueError, KeyError, TypeError):
+    pass
+MODEL_FILE = os.path.join(HOME, ".config/q-voice/model")
+MODEL_WORDS = ("/model",)
+
+
+def _invoke(tool, args, timeout=30):
+    r = SESSION.post(f"{GATEWAY_URL}/tools/invoke", headers={"Authorization": f"Bearer {GATEWAY_TOKEN}"},
+                     json={"tool": tool, "args": args}, timeout=timeout)
+    body = r.json()
+    inner = json.loads(body["result"]["content"][0]["text"]) if body.get("ok") else {}
+    if not isinstance(inner, dict) or inner.get("ok") is False or not body.get("ok"):
+        raise RuntimeError((inner.get("error") if isinstance(inner, dict) else None) or body.get("error") or f"HTTP {r.status_code}")
+    return inner
+
+
+def cmd_abort_agent(args):
+    """Panel cancel button. `openclaw tasks cancel` is gone (2026.11.3) and the laptop has no CLI, so stop the child
+    session's run over /tools/invoke: `subagents` list from this panel's session finds the child's runId, then
+    `subagents` cancel stops it (HTTP `sessions` stop is refused outside the gateway). Prints JSON; exit 1 on failure."""
+    def call(a):
+        r = SESSION.post(f"{GATEWAY_URL}/tools/invoke", headers={"Authorization": f"Bearer {GATEWAY_TOKEN}"},
+                         json={"tool": "subagents", "args": a, "sessionKey": panel_session_key()}, timeout=30)
+        body = r.json()
+        if not body.get("ok"):
+            raise RuntimeError(body.get("error") or f"HTTP {r.status_code}")
+        inner = json.loads(body["result"]["content"][0]["text"])
+        if inner.get("status") not in ("ok", None) or inner.get("error"):
+            raise RuntimeError(inner.get("error") or inner.get("text") or inner.get("status"))
+        return inner
+    try:
+        lst = call({"action": "list", "recentMinutes": 1440})
+        rows = [x for x in (lst.get("active") or []) + (lst.get("recent") or []) if x.get("sessionKey") == args.key]
+        if not rows:
+            raise RuntimeError("not an agent of this panel's session")
+        inner = call({"action": "cancel", "runId": rows[0]["runId"]})
+        if inner.get("found") is False:
+            raise RuntimeError("gateway did not find run " + rows[0]["runId"])
+    except Exception as e:  # noqa
+        log(f"ABORT {args.key} failed: {e}")
+        print(json.dumps({"ok": False, "error": str(e)}))
+        sys.exit(1)
+    log(f"ABORT {args.key}: {json.dumps(inner)[:300]}")
+    print(json.dumps({"ok": True, "result": inner}))
+
+
+def panel_session_key():
+    return f"agent:{AGENT}:openai-user:{USER}".lower()
+
+
+def panel_model_now():
+    """-> the short name of the model this machine's panel session reports (or its raw id), '' if unknown."""
+    key = panel_session_key()
+    try:
+        for s in _invoke("sessions_list", {"search": USER, "limit": 20}, timeout=10).get("sessions", []):
+            if s.get("key") == key:
+                m = str(s.get("model") or "")
+                for short, (full, _) in PANEL_MODELS.items():
+                    if full.split("/", 1)[1] == m:
+                        return short
+                return m
+    except Exception as e:  # noqa
+        log(f"MODEL: lookup failed: {e}")
+    return ""
+
+
+def panel_model_set(name):
+    """Pin (or for the default, clear) this machine's panel model; -> (ok, line for the panel)."""
+    name = (name or "").strip().lower()
+    _flat = lambda x: x.lower().replace(" ", "").replace("-", "")
+    name = {"default": PANEL_DEFAULT, **PANEL_TIERS, **{_flat(lb): k for k, (_, lb) in PANEL_MODELS.items()}}.get(_flat(name), name)
+    if name not in PANEL_MODELS:
+        return False, "Models: " + ", ".join(PANEL_MODELS) + f" (now {panel_model_now() or 'unknown'})"
+    full, label = PANEL_MODELS[name]
+    model = "default" if name == PANEL_DEFAULT else full   # "default" clears the pin (null is refused)
+    try:
+        _invoke("sessions", {"action": "patch", "sessionKey": panel_session_key(), "model": model})
+    except Exception as e:  # noqa
+        log(f"MODEL: switch to {name} failed: {e}")
+        return False, f"model switch failed: {e}"
+    try:
+        if WS != "main":
+            raise OSError("the mirror is the main panel's")
+        os.makedirs(os.path.dirname(MODEL_FILE), exist_ok=True)
+        with open(MODEL_FILE, "w") as f:
+            f.write(name + "\n")
+    except OSError:
+        pass
+    now = panel_model_now()
+    log(f"MODEL: panel set to {name} (session reports {now or 'unknown'})")
+    tail = f", falls back to {PANEL_MODELS[PANEL_TIERS['fast']][1]} at its limit" if model == "default" else ""
+    return True, f"Panel model: {label}{tail}."
+
+
+def cmd_model(args):
+    """`q_voice.py model [name]`: no name prints {"model": short-or-raw}; a name switches and prints the result."""
+    if not args.name:
+        print(json.dumps({"model": panel_model_now(), "names": {k: lb for k, (_, lb) in PANEL_MODELS.items()}}))
+        return
+    ok, line = panel_model_set(args.name)
+    print(json.dumps({"ok": ok, "model": panel_model_now() if ok else "", "message": line}))
+    if not ok:
+        sys.exit(1)
+
+
+def model_command(text):
+    """Typed `/model [name]` in the panel."""
+    parts = text.split(None, 1)
+    if len(parts) < 2:
+        now = panel_model_now()
+        line = f"Panel model: {PANEL_MODELS[now][1] if now in PANEL_MODELS else now or 'unknown'}. Switch with /model " + "|".join(PANEL_MODELS) + "."
+        ok = True
+    else:
+        ok, line = panel_model_set(parts[1])
+    if not ok:
+        emit({"type": "error", "message": line})
+        return
+    remember("q", line)
+    emit({"type": "done", "reply": line})
+
+
 def cmd_turn(args):
     pause_media()
     if args.listen:
@@ -1778,6 +2457,9 @@ def cmd_turn(args):
     try:
         if args.text and args.text.strip().lower() in RESET_WORDS:
             reset_session()
+            return
+        if args.text and args.text.strip().lower().split(None, 1)[0] in MODEL_WORDS:
+            model_command(args.text.strip())
             return
         if args.text:
             run_turn(args.text)
@@ -1797,6 +2479,7 @@ def cmd_turn(args):
             run_turn(text, t_end, speaker)
             return
         # --listen (optionally --converse)
+        args.converse = args.converse and FOLLOW_UP
         start_timeout = VAD_START_TIMEOUT_S
         hint = "speak, or press again to send"
         while not Ctl.cancel.is_set():
@@ -1832,21 +2515,34 @@ def cmd_turn(args):
 
 def say_line(text):
     """Speak one line without involving the model (used to turn a stranger away)."""
-    cmd_say(argparse.Namespace(text=text))
+    cmd_say(argparse.Namespace(text=text, summary=False))
 
 
 def cmd_say(args):
+    if getattr(args, "summary", False):           # say --summary (q_inbox.py reports): run_turn's two-sentence rule
+        parts = summary_of(args.text)[0]
+        if not SPEAK_SUMMARY:                     # summary off: everything, up to run_turn's Q_SPEAK_MAX_CHARS
+            n = 0
+            for i, s in enumerate(parts):
+                n += len(s)
+                if n > SPEAK_MAX_CHARS:
+                    parts = parts[:max(1, i)]
+                    break
+        if not parts:
+            return
+        text = clean_text(args.text)
     pause_media()
     stop = threading.Event()
     player = Player()
-    text = clean_text(args.text)
+    if not getattr(args, "summary", False):       # plain say (scripted lines): unchanged, every sentence spoken
+        text = clean_text(args.text)
+        parts = []
+        sp = Splitter(parts.append)
+        sp.feed(text + " ")
+        sp.flush()
+        if not parts:
+            parts = [text]
     set_state("speaking", "", text)
-    parts = []
-    sp = Splitter(parts.append)
-    sp.feed(text + " ")
-    sp.flush()
-    if not parts:
-        parts = [text]
     chain = tts_chain()
     try:
         for i, s in enumerate(parts):
@@ -1861,6 +2557,9 @@ def cmd_say(args):
                     break
                 except Exception as e:  # noqa
                     dbg(f"tts[{name}] failed: {e}")
+                    if not stop.is_set():
+                        tts_log(f"say: tts[{name}] failed on part {i + 1} ({len(s)} chars): "
+                                f"{type(e).__name__}: {str(e)[:200]}")
         if not stop.is_set():
             player.finish()
     finally:
@@ -1908,6 +2607,106 @@ def cmd_speaker_status(args):
               f"  {r.get('seconds', 0):4.1f}s  {r.get('device') or 'phone/tv bridge'}")
 
 
+def ws_pin(ws):
+    """Give a workspace session the main panel session's model pin and thinking level. -> True when both are set.
+    The gateway creates a session on its first turn, so this may fail before then; cmd_ws retries after turns."""
+    main_key = f"agent:{AGENT}:openai-user:{BASE_USER}".lower()
+    import shutil
+    cli = shutil.which("openclaw") or os.path.join(HOME, ".local/bin/openclaw")
+
+    def stored(key):
+        # the sessions tool lists no pins (modelOverride, thinkingLevel); the session store, read by the CLI, does
+        out = subprocess.run([cli, "sessions", "--json", "--limit", "all"], capture_output=True, text=True, timeout=60).stdout
+        d = json.loads(out)
+        return next((s for s in (d.get("sessions") if isinstance(d, dict) else d) or [] if s.get("key") == key), None)
+    src = stored(main_key)
+    if not src:
+        raise RuntimeError("main panel session not found")
+    prov, mod = src.get("providerOverride"), src.get("modelOverride")
+    args = {"action": "patch", "sessionKey": f"agent:{AGENT}:openai-user:{ws_user(ws)}".lower(),
+            "model": f"{prov}/{mod}" if prov and mod else (mod or "default")}
+    if src.get("thinkingLevel"):
+        args["thinkingLevel"] = src["thinkingLevel"]
+    # a patch on a key with no session yet answers ok but may not stick: patch, read back, patch once more
+    for _ in range(2):
+        _invoke("sessions", args, timeout=20)
+        time.sleep(1)
+        got = stored(args["sessionKey"])
+        if got and got.get("modelOverride") == mod and got.get("thinkingLevel") == src.get("thinkingLevel"):
+            return True
+    return False
+
+
+def ws_after_turn():
+    """After a turn in a workspace whose pin hasn't taken yet (new session): pin it now. Best effort."""
+    if WS == "main":
+        return
+    d = ws_load()
+    row = next((w for w in d["list"] if w["id"] == WS), None)
+    if not row or row.get("pinned"):
+        return
+    try:
+        if not ws_pin(WS):
+            log(f"WS: pin {WS} did not stick yet")
+            return
+    except Exception as e:  # noqa
+        log(f"WS: pin {WS} failed: {e}")
+        return
+    d = ws_load()
+    for w in d["list"]:
+        if w["id"] == WS:
+            w["pinned"] = True
+    ws_save(d)
+    log(f"WS: {WS} pinned like main")
+
+
+def cmd_ws(args):
+    """`q_voice.py ws [list|new NAME|rename ID NAME|switch ID|delete ID]`: panel workspaces; prints the state as JSON.
+    delete keeps the gateway session and moves the history aside (ws/.deleted), so nothing is lost for good."""
+    d = ws_load()
+    a = args.action
+    ids = [w["id"] for w in d["list"]]
+    if a == "new":
+        name = " ".join((args.arg or "").split())[:40] or "Workspace"
+        base = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:24] or "ws"
+        if not base[0].isalnum() or base == "main":
+            base = "ws-" + base
+        wid, n = base, 2
+        deleted = os.listdir(os.path.join(WS_DIR, ".deleted")) if os.path.isdir(os.path.join(WS_DIR, ".deleted")) else []
+        while wid in ids or any(x.startswith(wid + ".") for x in deleted):
+            wid, n = f"{base}-{n}", n + 1           # never reuse a deleted workspace's session
+        row = {"id": wid, "name": name, "created": int(time.time()), "pinned": False}
+        d["list"].append(row)
+        d["current"] = wid
+        os.makedirs(os.path.join(WS_DIR, wid), exist_ok=True)
+        ws_save(d)
+        try:
+            row["pinned"] = ws_pin(wid)
+            ws_save(d)
+        except Exception as e:  # noqa: the session may not exist before its first turn; pinned after it
+            log(f"WS: pin {wid} deferred: {e}")
+    elif a == "rename":
+        for w in d["list"]:
+            if w["id"] == args.arg:
+                w["name"] = " ".join((args.name or "").split())[:40] or w["name"]
+        ws_save(d)
+    elif a == "switch":
+        if args.arg in ids:
+            d["current"] = args.arg
+            ws_save(d)
+    elif a == "delete":
+        if args.arg and args.arg != "main" and args.arg in ids:
+            d["list"] = [w for w in d["list"] if w["id"] != args.arg]
+            if d["current"] == args.arg:
+                d["current"] = "main"
+            src = os.path.join(WS_DIR, args.arg)
+            if os.path.isdir(src):
+                os.makedirs(os.path.join(WS_DIR, ".deleted"), exist_ok=True)
+                os.replace(src, os.path.join(WS_DIR, ".deleted", f"{args.arg}.{int(time.time())}"))
+            ws_save(d)
+    print(json.dumps(d, ensure_ascii=False))
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1922,6 +2721,9 @@ def main():
     t.add_argument("--pickup", action="store_true", help="with --json: q_pickup.py reporting a finished agent")
     s = sub.add_parser("say")
     s.add_argument("text")
+    s.add_argument("--summary", action="store_true", help="speak only the spoken summary, as run_turn does (Q_SPEAK_SUMMARY)")
+    sc = sub.add_parser("spoken-cut", help="print {\"spoken\": offset|null} for a finished reply text (say --summary's split)")
+    sc.add_argument("text")
     e = sub.add_parser("enroll", help="add recent clips to a voice profile (no name = list profiles)")
     e.add_argument("name", nargs="?")
     e.add_argument("--last", type=int, default=1, help="how many of the most recent clips to enroll (default 1)")
@@ -1931,11 +2733,22 @@ def main():
     st.add_argument("-n", type=int, default=15)
     hp = sub.add_parser("hub-pair", help="pair this machine with the Q Hub (Q_HUB_URL) using an 8-digit code")
     hp.add_argument("code")
+    md = sub.add_parser("model", help="show or switch this machine's panel model (choices: ~/.config/q-voice/models.json)")
+    md.add_argument("name", nargs="?")
+    ab = sub.add_parser("abort-agent", help="panel cancel button: stop a background agent's session (JSON result)")
+    ab.add_argument("key", help="child session key, agent:main:subagent:<uuid>")
+    wsp = sub.add_parser("ws", help="panel workspaces: list | new NAME | rename ID NAME | switch ID | delete ID")
+    wsp.add_argument("action", nargs="?", default="list", choices=["list", "new", "rename", "switch", "delete"])
+    wsp.add_argument("arg", nargs="?")
+    wsp.add_argument("name", nargs="?")
     args = ap.parse_args()
     if args.cmd == "enroll":
         return cmd_speakers(args)
     if args.cmd == "speaker-status":
         return cmd_speaker_status(args)
+    if args.cmd == "spoken-cut":
+        print(json.dumps({"spoken": summary_of(args.text)[1]}))
+        return
     if args.cmd == "hub-pair":
         if not HUB_URL:
             sys.exit("Q_HUB_URL not set")
@@ -1946,6 +2759,12 @@ def main():
         return
     if not GATEWAY_URL or not GATEWAY_TOKEN:
         sys.exit("Q_GATEWAY_URL / Q_GATEWAY_TOKEN not set (see q_voice.env.example; q_voice.sh setup)")
+    if args.cmd == "ws":
+        return cmd_ws(args)
+    if args.cmd == "model":
+        return cmd_model(args)
+    if args.cmd == "abort-agent":
+        return cmd_abort_agent(args)
     if args.cmd == "turn":
         if args.json:
             global VIA, QUIET, PICKUP
@@ -1963,16 +2782,22 @@ def main():
                 set_state("thinking", PICKUP)       # the panel stops sending now, not after playerctl
             try:
                 cmd_turn(args)
+            except Exception as e:                 # never end a panel turn silently: show a short error line
+                if not PICKUP:
+                    emit({"type": "error", "message": f"turn failed: {type(e).__name__}"})
+                raise
             finally:
                 emit({"type": "exit"})
                 try:
                     os.remove(pidf)
                 except OSError:
                     pass
+            ws_after_turn()
             if PICKUP and TURN_FAILED:
                 sys.exit(1)
             return
         cmd_turn(args)
+        ws_after_turn()
     else:
         cmd_say(args)
 

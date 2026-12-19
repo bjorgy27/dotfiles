@@ -754,15 +754,10 @@ Item {
       if (width < lion.ringW * 6) return       // not laid out yet (panel closed): nothing to draw
       let r = width / 2 - lion.ringW, cx = width / 2, cy = height / 2, n = 96, span = Math.PI * 1.35
       ctx.lineCap = "butt"
-      for (let pass = 0; pass < 2; pass++) {    // pass 0: soft wide glow, pass 1: the arc itself
-        for (let i = 0; i < n; i++) {           // tail fades in towards the head; slight overlap hides the seams
-          let t = (i + 1) / n, c = galaxy(t)
-          let a0 = -Math.PI / 2 + span * i / n, a1 = -Math.PI / 2 + span * (i + 1.4) / n
-          ctx.strokeStyle = Qt.rgba(c[0], c[1], c[2], pass ? 0.15 + 0.85 * Math.pow(t, 1.2) : Math.pow(t, 2) * 0.3)
-          ctx.lineWidth = lion.ringW * (pass ? 1.4 : 2.0)
-          ctx.beginPath(); ctx.arc(cx, cy, r, a0, a1, false); ctx.stroke()
-        }
-      }
+      // one flat arc, a single solid colour (glow pass and colour/alpha tail removed 2026-11-12)
+      ctx.strokeStyle = "#c58cff"
+      ctx.lineWidth = lion.ringW * 1.4
+      ctx.beginPath(); ctx.arc(cx, cy, r, -Math.PI / 2, -Math.PI / 2 + span, false); ctx.stroke()
       // star specks along the arc, denser and brighter towards the head (fixed seed: identical every paint)
       let seed = 7
       function rnd() { seed = (seed * 16807) % 2147483647; return seed / 2147483647 }
@@ -773,8 +768,6 @@ Item {
         ctx.beginPath(); ctx.arc(cx + rr * Math.cos(a), cy + rr * Math.sin(a), sz, 0, 2 * Math.PI); ctx.fill()
       }
       let head = -Math.PI / 2 + span, hx = cx + r * Math.cos(head), hy = cy + r * Math.sin(head)
-      ctx.fillStyle = Qt.rgba(1, 0.75, 0.95, 0.35)
-      ctx.beginPath(); ctx.arc(hx, hy, lion.ringW * 1.5, 0, 2 * Math.PI); ctx.fill()
       ctx.fillStyle = Qt.rgba(1, 1, 1, 0.95)
       ctx.beginPath(); ctx.arc(hx, hy, lion.ringW * 0.85, 0, 2 * Math.PI); ctx.fill()
     }

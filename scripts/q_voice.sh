@@ -123,6 +123,7 @@ case "${1:-toggle}" in
   say)  shift; [ -n "${*:-}" ] || { echo "usage: $0 say <text>"; exit 2; }
         exec "$Q_PY" "$Q_ENGINE" say "$*" ;;
   enroll) shift; exec "$Q_PY" "$Q_ENGINE" enroll "$@" ;;
+  abort-agent) shift; exec "$Q_PY" "$Q_ENGINE" abort-agent "$@" ;;   # panel cancel button (JSON result)
   status) status ;;
   setup)  shift; setup "${1:-}" ;;
   *) echo "usage: $0 {toggle|cancel|ask <text>|say <text>|enroll [name] [--last N]|status|setup [whisper]}"; exit 2 ;;

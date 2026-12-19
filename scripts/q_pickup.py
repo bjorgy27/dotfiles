@@ -23,10 +23,22 @@ never repeats a report, and a pickup turn that died with the service runs again.
 
   Q_PICKUP=0                 off
   Q_PICKUP_SESSION=<key>     watch another requester session (default: the panel's)
+
+The laptop panel holds its own conversation (laptop-voice, Q Hub session "laptop")
+and has no openclaw CLI, so this machine also watches that session and runs its
+pickup turn on the laptop itself, as the laptop's own hub device, over SSH: the
+report lands in the laptop conversation and on the laptop's panel, never here.
+State is kept apart in pickup-remote.json. Off unless both are set:
+
+  Q_PICKUP_REMOTE_KEY=<key>  the other panel's session (agent:main:openai-user:laptop-voice)
+  Q_PICKUP_REMOTE_CMD=<cmd>  how to reach it (ssh -F <conf> -o BatchMode=yes laptop)
+  Q_PICKUP_REMOTE_DIR=<dir>  its scripts directory, relative to its home (.config/scripts)
 """
 
 import json
 import os
+import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -58,10 +70,21 @@ ENABLED = CONF.get("Q_PICKUP", "1") == "1"
 PANEL_KEY = (CONF.get("Q_PICKUP_SESSION") or "agent:%s:openai-user:%s" % (
     CONF.get("Q_AGENT", "main"),
     CONF.get("Q_USER") or "%s-voice" % (CONF.get("Q_DEVICE") or socket.gethostname()))).lower()
+BASE_USER = (CONF.get("Q_USER") or "%s-voice" % (CONF.get("Q_DEVICE") or socket.gethostname())).lower()
+WS_FILE = os.path.expanduser("~/.local/state/q-voice/workspaces.json")   # q_voice.py ws
+WS_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 RUN = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "q-voice")
 STATEF = CONF.get("Q_PICKUP_STATE") or os.path.expanduser("~/.local/state/q-voice/pickup.json")
 VOICE_PY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "q_voice.py")
 VOICE_PYTHON = CONF.get("Q_PY") or os.path.expanduser("~/.local/share/q-voice/venv/bin/python")
+# What runs on the other machine: its own q_pickup.py says whether its screen is locked (its q_voice.py checks
+# for a turn in flight), then its q_voice.py runs the pickup turn there. sys.argv: scripts dir, the note.
+REMOTE_PY = ("import os,sys;d=os.path.expanduser(os.path.join('~',sys.argv[1]));sys.path.insert(0,d);import q_pickup as p;"
+             "p.screen_locked() and sys.exit(p.BUSY_EXIT);"
+             "y=p.VOICE_PYTHON if os.access(p.VOICE_PYTHON,os.X_OK) else sys.executable;"
+             "os.execv(y,[y,os.path.join(d,'q_voice.py'),'turn','--json','--pickup','--text',sys.argv[2]])")
+REMOTE_BUSY_RETRY = 20     # seconds before asking a busy or locked remote panel again
+SSH_FAILED = 255           # ssh's own exit code: the other machine is asleep or away
 
 # openclaw task status -> how the note words it. Not cancelled: Beck did that himself.
 FIRE = {"succeeded": "done", "failed": "failed", "timed_out": "timed out", "lost": "lost"}
@@ -168,10 +191,13 @@ class Pickup:
     An id is seen once its turn exits 0 (or is given up on). A turn that outlived a
     restart is waited out and counted; one that died with the service runs again."""
 
-    def __init__(self):
+    def __init__(self, key=None, statef=None, remote=None, ws="main"):
+        # key: the requester session watched. remote: argv prefix (ssh ...) when that panel is another machine.
+        # ws: the panel workspace that session belongs to; its pickup turn runs there (Q_WS), whatever is on screen
+        self.key, self.statef, self.remote, self.ws = (key or PANEL_KEY).lower(), statef or STATEF, remote, ws
         self.seen, self.inflight, self.first = [], None, True
         try:
-            with open(STATEF) as f:
+            with open(self.statef) as f:
                 d = json.load(f)
             self.seen, self.inflight, self.first = list(d.get("seen") or []), d.get("inflight"), False
         except (OSError, ValueError):
@@ -183,13 +209,13 @@ class Pickup:
         self.waiting = ""          # why ready reports are held; logged once per change
 
     def save(self):
-        os.makedirs(os.path.dirname(STATEF), exist_ok=True)
-        tmp = STATEF + ".tmp.%d" % os.getpid()
+        os.makedirs(os.path.dirname(self.statef), exist_ok=True)
+        tmp = self.statef + ".tmp.%d" % os.getpid()
         with open(tmp, "w") as f:
             json.dump({"seen": self.seen[-KEEP:], "inflight": self.inflight}, f)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, STATEF)
+        os.replace(tmp, self.statef)
 
     def mark(self, ids):
         for i in ids:
@@ -205,7 +231,7 @@ class Pickup:
         for t in tasks:
             tid = t.get("taskId") or t.get("runId")
             if (tid and tid not in self.seen_set and t.get("childSessionKey")
-                    and (t.get("requesterSessionKey") or "").lower() == PANEL_KEY
+                    and (t.get("requesterSessionKey") or "").lower() == self.key
                     and t.get("deliveryStatus") in NO_ANNOUNCE and t.get("status") in FIRE):
                 out.append((tid, t))
         out.sort(key=lambda p: as_ms(p[1].get("endedAt")) or 0)
@@ -236,7 +262,7 @@ class Pickup:
             self.mark([tid for tid, _ in fresh])
             self.first = False
             self.save()
-            log("watching %s, %d finished agent(s) marked read" % (PANEL_KEY, len(fresh)))
+            log("watching %s, %d finished agent(s) marked read" % (self.key, len(fresh)))
             return
         stale = [tid for tid, t in fresh if now_ms - (as_ms(t.get("endedAt")) or now_ms) > MAX_AGE_MS]
         if stale:
@@ -247,7 +273,8 @@ class Pickup:
         ready = [(tid, t) for tid, t in fresh if tid not in self.seen_set and self.retry_at.get(tid, 0) <= mono]
         if not ready:
             return
-        why = "a turn is in flight" if panel_busy() else "the screen is locked" if screen_locked() else ""
+        # this desk's state says nothing about the other machine's panel: that side checks its own (exit 75)
+        why = "" if self.remote else ("a turn is in flight" if panel_busy() else "the screen is locked" if screen_locked() else "")
         if why:
             if why != self.waiting:
                 log("%d agent report(s) waiting: %s" % (len(ready), why))
@@ -259,13 +286,19 @@ class Pickup:
     def launch(self, ready):
         python = VOICE_PYTHON if os.access(VOICE_PYTHON, os.X_OK) else sys.executable
         cmd = [python, VOICE_PY, "turn", "--json", "--pickup", "--text", prompt([t for _, t in ready])]
+        if self.remote:
+            # one shell word list for the far side; every piece quoted, the note included
+            cmd = self.remote + [" ".join(shlex.quote(w) for w in (
+                "python3", "-c", REMOTE_PY, CONF.get("Q_PICKUP_REMOTE_DIR") or ".config/scripts", cmd[-1]))]
         self.batch = [tid for tid, _ in ready]
+        env = None if self.remote else dict(os.environ, Q_WS=self.ws)
         self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                     start_new_session=True)
+                                     start_new_session=True, env=env)
         self.started = time.monotonic()
         self.inflight = {"ids": self.batch, "pid": self.proc.pid}
         self.save()
-        log("reporting %s" % ", ".join(_clean(t.get("label") or tid, 40) for tid, t in ready))
+        log("reporting %s%s" % (", ".join(_clean(t.get("label") or tid, 40) for tid, t in ready),
+                                " on %s" % self.key if self.remote else ""))
 
     def reap(self, rc):
         ids, self.proc, self.batch, self.inflight = self.batch, None, [], None
@@ -274,7 +307,14 @@ class Pickup:
             self.mark(ids)
         elif rc == BUSY_EXIT:          # Beck got in first; go again once the panel is idle
             for i in ids:
-                self.retry_at[i] = mono + 5
+                self.retry_at[i] = mono + (REMOTE_BUSY_RETRY if self.remote else 5)
+        elif self.remote and rc == SSH_FAILED:
+            # asleep or off the tailnet: not a failed turn, so no try is spent; the 12 h age limit ends the wait
+            for i in ids:
+                self.retry_at[i] = mono + RETRY
+            if self.waiting != "away":
+                log("%s is unreachable, %d agent report(s) waiting" % (self.key, len(ids)))
+                self.waiting = "away"
         else:
             given_up = []
             for i in ids:
@@ -290,3 +330,48 @@ class Pickup:
             log("pickup turn failed (exit %d), %s" % (rc, "gave up on %d" % len(given_up) if given_up
                                                       else "retrying in %ds" % RETRY))
         self.save()
+
+
+class Pickups:
+    """This panel's pickup plus, when configured, the other machine's (Q_PICKUP_REMOTE_KEY / _CMD).
+    Each watches one requester session with its own state file, so a report only ever goes to the
+    conversation that started the agent. One failing never stops the other."""
+
+    def __init__(self):
+        self.all = [Pickup()]
+        key, cmd = (CONF.get("Q_PICKUP_REMOTE_KEY") or "").lower(), shlex.split(CONF.get("Q_PICKUP_REMOTE_CMD") or "")
+        if key and cmd and key != self.all[0].key:
+            root, ext = os.path.splitext(STATEF)
+            self.all.append(Pickup(key, root + "-remote" + ext, cmd))
+        self.ws = {}               # workspace id -> Pickup for the panel's extra workspaces (q_voice.py ws)
+
+    def sync_ws(self):
+        """One Pickup per extra panel workspace in workspaces.json, so an agent a workspace started reports there."""
+        try:
+            with open(WS_FILE) as f:
+                ids = [w.get("id") for w in (json.load(f).get("list") or []) if isinstance(w, dict)]
+        except (OSError, ValueError, AttributeError):
+            ids = []
+        ids = [i for i in ids if isinstance(i, str) and i != "main" and WS_ID.fullmatch(i)]
+        for i in ids:
+            if i not in self.ws:
+                root, ext = os.path.splitext(STATEF)
+                key = "agent:%s:openai-user:%s-%s" % (CONF.get("Q_AGENT", "main"), BASE_USER, i)
+                self.ws[i] = Pickup(key, "%s-ws-%s%s" % (root, i, ext), None, i)
+        for i in list(self.ws):
+            if i not in ids and self.ws[i].proc is None:
+                del self.ws[i]     # deleted workspace: stop watching (a running report finishes first)
+
+    def tick(self, tasks, now_ms):
+        err = None
+        try:
+            self.sync_ws()
+        except Exception as exc:                                  # noqa: BLE001
+            err = exc
+        for p in self.all + list(self.ws.values()):
+            try:
+                p.tick(tasks, now_ms)
+            except Exception as exc:                              # noqa: BLE001
+                err = exc
+        if err:
+            raise err

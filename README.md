@@ -22,7 +22,7 @@ dotfiles/
 ├── quickshell/     # Bar and widgets (QML)
 ├── scripts/        # Capture/record, wallpaper, voice, and widget poll scripts
 ├── wallpapers/     # Wallpaper collection
-├── xfce4/          # Thunar settings
+├── xfce4/          # xfconf settings (ristretto, xsettings)
 └── zed/            # Zed editor
 ```
 
@@ -42,10 +42,16 @@ layouts.
 - `polls/` - the background pollers each widget reads from (weather, radar frames,
   aircraft, CPU/temps/system, battery, network, Bluetooth, Canvas, Tessie, Bambu, updates)
 - `wallpaper/` - selector and shuffler, plus the spinning-globe wallpaper generator
-- `init/` - session startup (quickshell, wallpaper, dark mode)
+- `init/` - session startup (quickshell, wallpaper, dark mode), the G502 host-mode
+  scripts and the OpenClaw gateway launcher
 - `lock/`, `listeners/` - lock screen message and audio listener
 - `hyprland_capture_*.sh`, `hyprland_record_*.sh` - screenshots and screen recording
 - `q_voice.*`, `q-whisper.service.example` - local speech-to-text voice assistant plumbing
+- `q_agents.py`, `q_agent_steps.py`, `q_pickup.py`, `q_inbox.py` - background agent
+  status, progress blips, finished-agent pickup and unsolicited replies for the Q panel
+- `q_gate.py`, `q_speech.py`, `q_fastlights.py`, `q_usage.py` - reply length/style gate,
+  numerals-to-speech for TTS, the kitchen-light fast path, and the plan usage readout
+- `dotlocal.sh` - syncs the untracked per-machine files between machines
 
 ## Dependencies
 
@@ -108,6 +114,163 @@ on later runs. Requires Hyprland >= 0.55.0 with the Lua config.
 > On a Hyprland release build, check out the matching `release/0.XX.x` branch in the
 > plugin repo after major Hyprland updates. Stay on `main` if you run `hyprland-git`.
 
+## Everyday use
+
+### Keybinds
+
+`SUPER` is the main modifier. The full list is in `hypr/hyprland.lua`.
+
+| Keys | Action |
+|------|--------|
+| `SUPER + RETURN` | Terminal (kitty) |
+| `SUPER + R` | App selector |
+| `SUPER + B` / `SUPER + D` | Firefox / Discord |
+| `SUPER + X` | Close window (`SUPER + SHIFT + X` to kill) |
+| `SUPER + V` | Toggle floating |
+| `SUPER + F` / `SUPER + SHIFT + F` | Fullscreen / maximize |
+| `SUPER + arrows` | Move focus |
+| `SUPER + ,` / `SUPER + .` | Focus previous / next monitor (add `SHIFT` to move the window) |
+| `SUPER + 1..0` | Switch workspace on this monitor |
+| `SUPER + SHIFT + 1..0` / `ALT + 1..0` | Send window to workspace silently / and follow it |
+| `SUPER + Q` | Toggle the bar |
+| `SUPER + N` | Dashboard (`SHIFT`: next preset, `CTRL`: fullscreen) |
+| `SUPER + TAB` / `SUPER + SHIFT + TAB` | Next / previous dashboard tab |
+| `SUPER + C` / `SUPER + SHIFT + C` | Control center / notifications |
+| `SUPER + W` / `SUPER + SHIFT + W` | Wallpaper selector / shuffle |
+| `SUPER + A` | Q chat panel (also the G502 back thumb button) |
+| `SUPER + T` | Start or stop a Q voice turn (also the G502 G3 button) |
+| `SUPER + SHIFT + T` | Cancel the Q turn |
+| `SUPER + L` | Lock |
+| `SUPER + Z` | Power menu |
+| `F12` / `SUPER + F12` | Screenshot: full / region |
+| `SHIFT + F12` / `SUPER + SHIFT + F12` | Start or stop screen recording |
+| `SUPER + SHIFT + Q` | Reload Hyprland |
+| `SUPER + SHIFT + E` | Exit Hyprland |
+
+### Q voice assistant
+
+First-time setup on a machine (creates the venv, fetches the VAD model, writes
+`~/.config/q-voice/env` from `scripts/q_voice.env.example`):
+
+```bash
+~/.config/scripts/q_voice.sh setup            # add "whisper" to also fetch the local STT model
+$EDITOR ~/.config/q-voice/env                 # set Q_GATEWAY_URL and Q_GATEWAY_TOKEN
+~/.config/scripts/q_voice.sh status           # checks config, venv, VAD model, whisper server, TTS
+```
+
+Day to day:
+
+```bash
+~/.config/scripts/q_voice.sh toggle           # start listening / end the turn (SUPER + T)
+~/.config/scripts/q_voice.sh cancel           # stop the current turn (SUPER + SHIFT + T)
+~/.config/scripts/q_voice.sh ask "question"   # typed turn from a terminal
+~/.config/scripts/q_voice.sh say "text"       # speak text through the TTS chain
+~/.config/scripts/q_voice.sh enroll           # list voice profiles
+~/.config/scripts/q_voice.sh enroll NAME --last 3   # add the last 3 clips to NAME's profile
+```
+
+The engine has a few more subcommands that the wrapper does not forward. Run them with
+the venv Python:
+
+```bash
+Q=~/.local/share/q-voice/venv/bin/python
+$Q ~/.config/scripts/q_voice.py model                 # show this machine's panel model
+$Q ~/.config/scripts/q_voice.py model NAME            # switch it (choices: ~/.config/q-voice/models.json)
+$Q ~/.config/scripts/q_voice.py ws list               # panel workspaces: list | new NAME | rename ID NAME | switch ID | delete ID
+$Q ~/.config/scripts/q_voice.py speaker-status        # voice profile per device, recent accept/refuse decisions
+$Q ~/.config/scripts/q_voice.py hub-pair 12345678     # pair with the Q Hub (needs Q_HUB_URL in the env file)
+python3 ~/.config/scripts/q_usage.py                  # plan usage as one JSON line (cached 60 s)
+```
+
+Settings worth knowing (all in `~/.config/q-voice/env` unless noted):
+
+- `Q_HUB_URL` - set it to relay turns through the Q Hub; unset talks to the gateway directly
+- `Q_FAST_LIGHTS=0` - turn off the kitchen-light fast path
+- `Q_GATE_LIMIT` / `Q_GATE_CEILING` - reply length limit and hard cap in characters
+  (defaults 250 and 1200); gate decisions are logged to `~/.local/state/q-voice/gate.jsonl`
+- `agentBlips` in `quickshell/local.js` - seconds between agent-progress updates in the
+  chat panel, `0` turns them off
+
+### OpenClaw gateway (desktop)
+
+The gateway runs in a visible kitty window on workspace 9, started at login by
+`hyprland.lua`, not as a systemd service. If it exits the window stays open with the exit
+status. To start it again by hand:
+
+```bash
+~/.config/scripts/init/openclaw_gateway.sh
+```
+
+### Logitech G502 X PLUS
+
+The G3 and back thumb binds need the mouse in HID++ host mode, which a reboot or replug
+resets. `hyprland.lua` sets it at login; the watcher keeps it set.
+
+```bash
+python3 ~/.config/scripts/init/g502_host_mode.py          # switch to host mode now
+python3 ~/.config/scripts/init/g502_host_mode.py status   # show the current mode
+python3 ~/.config/scripts/init/g502_watch.py --onboard    # back to the onboard profile once (testing)
+```
+
+To run the watcher as a user service, save this as
+`~/.config/systemd/user/g502-host-mode.service` and enable it:
+
+```ini
+[Unit]
+Description=Keep Logitech G502 X PLUS in HID++ host mode (G3 = mouse:277)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I -u %h/.config/scripts/init/g502_watch.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now g502-host-mode.service
+```
+
+### Keeping the two machines in step
+
+Tracked files go through GitHub on the `beck` branch:
+
+```bash
+cd ~/dotfiles
+git status -sb                      # what changed here
+git add -A && git commit -m "..."   # check `git status` first for stray files
+git push origin beck
+
+# on the other machine
+cd ~/dotfiles
+git pull --rebase origin beck       # commit or stash local changes first
+```
+
+`~/.config` holds symlinks into this repo, so a pull takes effect right away: quickshell
+reloads changed QML by itself, and `SUPER + SHIFT + Q` reloads Hyprland.
+
+Untracked per-machine files (listed in `scripts/dotlocal.manifest`) go through
+`dotlocal.sh` instead:
+
+```bash
+~/.config/scripts/dotlocal.sh status          # compare the store with the live files
+~/.config/scripts/dotlocal.sh capture         # live -> store, after editing a live file
+~/.config/scripts/dotlocal.sh -n sync HOST    # dry run: pull then push, newer copy wins
+~/.config/scripts/dotlocal.sh sync HOST
+~/.config/scripts/dotlocal.sh apply           # store -> live on this machine
+```
+
+### Tests
+
+```bash
+cd ~/dotfiles/scripts
+python3 -m unittest test_q_speech test_q_agent_steps
+```
+
 ## Per-machine settings
 
 Both machines run the same branch, so anything that differs is gitignored and seeded from
@@ -115,8 +278,8 @@ an example file:
 
 | File | Holds |
 |------|-------|
-| `hypr/perdevice.lua` | Monitors, cursor size, workspace priority (see `perdevice.example.lua`) |
-| `quickshell/local.js` | Radar home location (see `local.example.js`) |
+| `hypr/perdevice.lua` | Monitors (by connector or `desc:` name), cursor monitor, workspace priority (see `perdevice.example.lua`) |
+| `quickshell/local.js` | Radar home location, voice headset, theme flavor, lion portrait, agent blips (see `local.example.js`) |
 | `quickshell/presets.local.json` | Dashboard layout for this machine |
 
 `perdevice.lua` matters most on multi-monitor setups: without `DEVICE.monitor_priority`

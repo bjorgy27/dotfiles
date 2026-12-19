@@ -6,3 +6,4 @@ var homeLon = 0.0;
 var voiceHeadset = "";  // name of the Bluetooth headset whose button starts a voice turn ("" = none)
 var themeFlavor = "";   // "" = the default (galaxy); or "mocha", "latte", "frappe", "macchiato"
 var showLion = true;     // false hides Q's lion portrait (chat header and corner lion) on this machine
+var agentBlips = 20;     // seconds between rewrites of the one silent grey agent-progress box at the foot of the Q chat; 0 turns it off

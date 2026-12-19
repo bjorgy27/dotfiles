@@ -1,5 +1,5 @@
 #!/bin/sh
-# Force GTK/GNOME apps (Thunar, gnome-text-editor, Firefox chrome, libadwaita
+# Force GTK/GNOME apps (Nautilus, gnome-text-editor, Firefox chrome, libadwaita
 # apps) into dark mode. dconf/gsettings values are machine-local and not
 # synced by this repo, so this needs to re-run on every login.
 

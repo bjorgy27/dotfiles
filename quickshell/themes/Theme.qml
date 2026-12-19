@@ -8,17 +8,18 @@ import "../local.js" as Local
 Singleton {
     id: root
 
-    // "galaxy" | "mocha" | "latte" | "frappe" | "macchiato"
-    property string flavor: (typeof Local.themeFlavor === "string" && Local.themeFlavor) ? Local.themeFlavor : "galaxy"
+    // "mocha" | "latte" | "frappe" | "macchiato" | "galaxy"
+    // default back to flat Catppuccin Mocha (Beck 2026-11-12: no gradients, simple dark)
+    property string flavor: (typeof Local.themeFlavor === "string" && Local.themeFlavor) ? Local.themeFlavor : "mocha"
 
     readonly property ColorTheme colors: {
         switch (flavor) {
-        case "mocha":     return mocha;
+        case "galaxy":    return galaxy;
         case "latte":     return latte;
         case "frappe":    return frappe;
         case "macchiato": return macchiato;
-        case "galaxy":
-        default:          return galaxy;
+        case "mocha":
+        default:          return mocha;
         }
     }
 

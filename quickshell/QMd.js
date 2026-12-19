@@ -116,6 +116,17 @@ function autoClose(s) {
 }
 
 // ---------- inline
+// Plain inline math outside $...$ ("delta V = v_e × ln(m0 / mf)", "x^2", "10^-3", "T_{max}"): a single-letter base
+// with a short subscript becomes <sub>, a short exponent <sup>. snake_case words (q_voice, wet_mass) stay as
+// typed because the base must be one letter standing alone and the script at most 3 characters. Runs on escaped
+// text before emphasis, and the result is a token, so _..._ italics can't eat the underscores.
+function mathScripts(h, tok) {
+  return h
+    .replace(/(^|[^A-Za-z0-9_\\])([A-Za-zΑ-ω])_(\{[^{}\s][^{}]{0,11}\}|[A-Za-z0-9]{1,3})(?![A-Za-z0-9_])/g,
+             function (m, pre, b, sc) { return pre + tok(b + "<sub>" + sc.replace(/^\{|\}$/g, "") + "</sub>") })
+    .replace(/(^|[^A-Za-z0-9_^\\]|(?=\)))([A-Za-z0-9Α-ω]{1,4}|\))\^(\{[^{}\s][^{}]{0,11}\}|[-−+]?[A-Za-z0-9.]{0,3}[A-Za-z0-9])(?![A-Za-z0-9_^])/g,
+             function (m, pre, b, sc) { return pre + b + tok("<sup>" + sc.replace(/^\{|\}$/g, "") + "</sup>") })
+}
 function inline(s, ctx, noLinks) {
   var toks = ctx.toks
   function tok(h) { toks.push(h); return T_OPEN + (toks.length - 1) + T_CLOSE }
@@ -182,7 +193,7 @@ function inline(s, ctx, noLinks) {
     }
     out += c; i++
   }
-  var h = escHtml(out)
+  var h = mathScripts(escHtml(out), tok)
     .replace(/&lt;br\s*\/?&gt;/gi, "\n")
     .replace(/\*\*\*(?![\s*])([\s\S]*?[^\s*])\*\*\*/g, "<b><i>$1</i></b>")
     .replace(/\*\*(?!\s)([\s\S]*?[^\s])\*\*/g, "<b>$1</b>")
