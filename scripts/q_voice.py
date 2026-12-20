@@ -432,7 +432,7 @@ def math_hold(s):
 # Portrait mood: the prefix asks the agent to open each reply with [lion:<mood>]. MoodFilter takes it (and any
 # later one) out of the stream before the panel, the speech and the log see it, holding back a tag that arrives
 # split across chunks ("[li" + "on:laugh]"). The last tag wins; unknown names count as "talk".
-MOODS = ("laugh", "point", "shrug", "yawn", "talk", "smug", "gloat", "eager", "blush", "think")      # talk: the default pose, whose mouth moves (LionAvatar.qml)
+MOODS = ("laugh", "point", "shrug", "yawn", "talk", "smug", "gloat", "eager", "blush", "think", "angry")      # talk: the default pose, whose mouth moves (LionAvatar.qml)
 _MOOD_TAG = re.compile(r"\[lion:([a-z_]*)\][ \t]*")
 # an audio tag that laughs ([laughs], [chuckles], [low chuckle], [dark laugh] ...): the portrait shows the laugh drawing
 # while that sentence is heard (Beck, 2026-10-05)
@@ -1316,6 +1316,7 @@ def stream_llm(text, on_delta, stop, holder, speaker=None):
             "`[lion:eager]` when you're keen to tell me something or making an emphatic point, `[lion:point]` when "
             "something worked, it's good news, you're correcting me or handing me the answer, `[lion:shrug]` when "
             "something broke, failed or can't be done, `[lion:yawn]` when it's boring, trivial or late at night, "
+            "`[lion:angry]` when something is outrageous or you're mock indignant, "
             "otherwise `[lion:talk]`; never tag a NO_REPLY")
     style = f"; {NATURAL}" + (f"; {EXPRESS}" if EL_V3 and tts_chain() and tts_chain()[0][0] == "elevenlabs" else "")
     style += f"; {MOOD}" if LION else ""

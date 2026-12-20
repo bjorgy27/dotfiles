@@ -36,7 +36,13 @@ Item {
   // all eight of Beck's drawings get used (Beck, 2026-10-05): the profiles and the open-mouthed front one have moods too
   readonly property var moodPose: ({ laugh: "laugh", point: "point", shrug: "shrug", yawn: "yawn", talk: "default",
                                      smug: "side_default", gloat: "side_talk", eager: "front_talk",
-                                     blush: "blush", think: "think" })
+                                     blush: "blush", think: "think", angry: "angry" })
+  // the cosmic set (Beck's Cosmic-Lion-Poses, 2026-12-19): these poses show assets/lion/cosmic/<pose>.png (512 disc)
+  // and cosmic/clear/<pose>.png (512 cut-out) as still drawings, no jaw or face rig (the rigs fit the old drawings).
+  // Poses not in the list (shrug, yawn) keep the old drawings and their rigs. cosmic: false brings the old set back.
+  property bool cosmic: true
+  readonly property var cosmicPoses: ["default", "point", "angry", "front_talk", "side_talk", "laugh", "blush", "think", "side_default"]
+  function fromSet(p) { return cosmic && cosmicPoses.indexOf(p) >= 0 }
   property bool resting: true
   // the poses that talk with their own mouth (each has its maps, assets/lion/jaw/<pose>-*, and its numbers in jawRig).
   // Every emotion gets its own, one at a time as Beck approves them (2026-10-05); a mood pose not in here hands over
@@ -58,6 +64,7 @@ Item {
     if (st === "speaking") {
       if (root.voiceGesture === "laugh") return "laugh"     // heard laughing (an audio tag): the laugh drawing
       let p = moodPose[mood] || "default"
+      if (fromSet(p)) return p
       if (jawRig[p] && jawRig[p].stillMouth) return stillStandIn[p] || "default"
       return talkingPoses.indexOf(p) >= 0 ? p : "default"
     }
@@ -130,7 +137,7 @@ Item {
   // before the next, so the jaw works through words even when the meter sits pinned at 1. Fast attack, a slightly
   // faster close, a little overshoot; each syllable picks a mouth shape between wide and round, and where the tongue
   // goes. The same pass drives the face while Q talks (stepTalkFace) and the ears' share of the speech.
-  readonly property bool talking: st === "speaking" && root.voiceLive && talkingPoses.indexOf(front.pose) >= 0
+  readonly property bool talking: st === "speaking" && root.voiceLive && talkingPoses.indexOf(front.pose) >= 0 && !fromSet(front.pose)
   property real jaw: 0
   property real jawVel: 0
   property real talkEnv: talking ? 1 : 0     // eases in and out with the talking (an inverted pose's closing)
@@ -584,6 +591,7 @@ Item {
   // the corner lion needs a cut-out (clear/); poses without one yet show the default cut-out there
   readonly property var clearPoses: ["default", "laugh", "point", "shrug", "side_default", "yawn", "blush", "think", "front_talk", "side_talk"]
   function src(p) {
+    if (fromSet(p)) return Qt.resolvedUrl("assets/lion/cosmic/" + (framed ? "" : "clear/") + p + ".png")
     if (!framed && clearPoses.indexOf(p) < 0) p = "default"
     return Qt.resolvedUrl("assets/lion/" + (framed ? "" : "clear/") + p + ".png")
   }
@@ -630,7 +638,7 @@ Item {
     readonly property real k: portrait.width / 512
     readonly property real padX: status === Image.Ready ? implicitWidth - 512 : 0
     readonly property real padY: status === Image.Ready ? implicitHeight - 512 : 0
-    readonly property var maps: lion.talkingPoses.indexOf(pose) >= 0 && jawSets.count > 0 ? lion.jawSet(pose) : null
+    readonly property var maps: lion.talkingPoses.indexOf(pose) >= 0 && !lion.fromSet(pose) && jawSets.count > 0 ? lion.jawSet(pose) : null
     readonly property var jset: maps || lion.jawSet("default")      // (bound even while it hands over to a still pose)
     readonly property bool stillMouth: !!lion.jawRig[pose] && !!lion.jawRig[pose].stillMouth
     readonly property var rig: lion.jawRig[pose] && !stillMouth ? lion.jawRig[pose] : lion.jawRig["default"]
