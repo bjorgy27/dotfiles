@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Effects
 import Quickshell
 import Quickshell.Io
 import Quickshell.Widgets
@@ -19,21 +20,38 @@ Item {
 
   readonly property bool isOpen: bar.state === "q_chat"
 
-  // the drawer's palette: flat Catppuccin Mocha surfaces and text (Theme), gold and crimson accents kept
-  readonly property real radius: metrics.s(22)
-  readonly property color gold: "#d4af61"
-  readonly property color goldDim: "#8a7442"
-  readonly property color crimson: "#8e1f33"
-  readonly property color crimsonHi: "#b8304a"
-  readonly property color violet: "#c58cff"
-  readonly property color ink: Theme.colors.textPrimary
-  readonly property color inkDim: Theme.colors.textSecondary
-  readonly property color inkMute: Theme.colors.textMuted
-  readonly property color glass: Theme.colors.panelDeep
-  // Markdown in Q's replies (QMd.js -> QMdView blocks, code highlighted by QHl.js), in the Q Galaxy inks
-  readonly property var mdColors: ({ text: "" + ink, strong: "#ffffff", muted: "" + inkMute, code: "" + gold,
-                                     codeBg: "" + Theme.colors.inset, link: "#9db8ff",
-                                     border: "" + Theme.colors.border, th: "" + Theme.colors.inset, quote: "#c9a7ff" })
+  // the drawer's look (redesign 2026-12-19): frosted glass over the wallpaper, one wallpaper-derived accent and a
+  // second tone for your bubbles. Every token lives in QPanelTheme.qml (ui); the old names below map onto it so the
+  // rest of the file and anything reading them keep working.
+  QPanelTheme { id: ui; z: -3 }               // also the hidden sampling canvas, under the backdrop
+  // the shell's metric names at the panel's scale (ui.k, local.js panelScale), for QMdView and the older parts
+  QtObject {
+    id: qm
+    function s(px) { return ui.s(px) }
+    readonly property real fontTiny: Math.round(metrics.fontTiny * ui.k)
+    readonly property real fontSmall: Math.round(metrics.fontSmall * ui.k)
+    readonly property real fontNormal: Math.round(metrics.fontNormal * ui.k)
+    readonly property real fontLarge: Math.round(metrics.fontLarge * ui.k)
+    readonly property real spacingSmall: Math.round(metrics.spacingSmall * ui.k)
+    readonly property real spacingNormal: Math.round(metrics.spacingNormal * ui.k)
+    readonly property real spacingLarge: Math.round(metrics.spacingLarge * ui.k)
+    readonly property real radiusNormal: Math.round(metrics.radiusNormal * ui.k)
+  }
+  readonly property real panelScale: ui.k     // local.js panelScale (Beck, 2026-12-09: 1.5x on the laptop)
+  readonly property real radius: ui.rLg
+  readonly property color gold: ui.accent
+  readonly property color goldDim: ui.accentLine
+  readonly property color crimson: ui.bubble
+  readonly property color crimsonHi: ui.alpha(ui.accent, 0.40)   // text selection
+  readonly property color violet: ui.accent
+  readonly property color ink: ui.ink
+  readonly property color inkDim: ui.inkDim
+  readonly property color inkMute: ui.inkMute
+  readonly property color glass: ui.fill
+  // Markdown in Q's replies (QMd.js -> QMdView blocks, code highlighted by QHl.js); opaque colours for the HTML
+  readonly property var mdColors: ({ text: "" + ink, strong: "#ffffff", muted: "" + inkMute, code: "" + Qt.lighter(ui.accent, 1.08),
+                                     codeBg: "#1d1e28", link: "" + ui.accent,
+                                     border: "#3a3d4c", th: "#262833", quote: "" + inkDim })
 
   readonly property string python: root.home + "/.local/share/q-voice/venv/bin/python"
   readonly property string client: root.home + "/.config/scripts/q_voice.py"
@@ -237,8 +255,8 @@ Item {
     return String.fromCodePoint(0xf06a9)                                                // robot
   }
   function agentTint(a) {
-    return a.status === "running" ? chat.violet : a.status === "queued" ? chat.gold
-         : a.status === "done" ? "#8fd19e" : "#ff7a8e"
+    return a.status === "running" ? ui.accent : a.status === "queued" ? ui.attention
+         : a.status === "done" ? ui.ok : ui.error
   }
   // ---- silent progress box (Beck, 2026-11-10): while agents spawned from a panel run (agents.json rows from
   // q_agents.py: label, startedAt, step) ONE grey box sits at the foot of the chat, under the newest message and
@@ -290,16 +308,18 @@ Item {
   readonly property string mode: typedPending ? "text" : voiceBusy ? "voice" : ""
   readonly property string typedPid: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/q-voice/typed.pid"
 
+  // one accent for every live state; speaking reads in the text tone, errors in red, idle muted
   readonly property color statusColor: {
     switch (status) {
-    case "listening":    return "#7fdcc9";
-    case "transcribing": return "#b9b4f5";
-    case "thinking":     return violet;
-    case "speaking":     return "#8fb4ff";
-    case "error":        return "#ff7a8e";
-    default:             return typedPending ? violet : goldDim;
+    case "listening":    return ui.accent;
+    case "transcribing": return ui.accent;
+    case "thinking":     return ui.accent;
+    case "speaking":     return ui.ink;
+    case "error":        return ui.error;
+    default:             return typedPending ? ui.accent : ui.inkMute;
     }
   }
+  readonly property bool working: status === "thinking" || status === "transcribing" || (typedPending && status === "")
 
   ListModel { id: messages }   // role: user | q | error | blip; text; speaker; pending
 
@@ -337,7 +357,7 @@ Item {
 
   // follow new messages only while the log is at the bottom; reading back up isn't interrupted
   property bool follow: true
-  readonly property real gutter: metrics.s(12)            // room on the right for the scrollbar
+  readonly property real gutter: ui.s(12)            // room on the right for the scrollbar
   function scrollDown(force) {
     if (force) follow = true
     if (follow) Qt.callLater(() => log.positionViewAtEnd())
@@ -359,7 +379,7 @@ Item {
   //      scripts/q_eq.py into transparent PNGs in ink colour, cached by a hash of the source, shown as inline images.
   //      Until a picture is ready (or if it can't be typeset) the source shows as text. q_voice.py never speaks it.
   readonly property string eqDir: (Quickshell.env("XDG_CACHE_HOME") || (root.home + "/.cache")) + "/q-voice/eq"
-  readonly property int eqDpi: Math.round(metrics.s(15) * 6.4 * 2)   // 12pt = the body's 15px, drawn at 2x for sharpness
+  readonly property int eqDpi: Math.round(ui.s(15) * 6.4 * 2)   // 12pt = the body's 15px, drawn at 2x for sharpness
   property var eqSizes: ({})        // key -> [w, h] in logical px, or false when it failed
   property var eqWant: []           // queued {key, tex, display}; plain JS list, changing it notifies nothing
   function eqParts(s) {             // [{text}, {text, tex, display}, ...]; a lone $ (prices) stays text
@@ -595,7 +615,7 @@ Item {
 
   // ---- layout: a deep-space drawer. Portrait, name and status up top against a nebula, the conversation under
   //      that, then the agents tray, pending attachments and the input at the bottom.
-  readonly property real pad: metrics.s(20)
+  readonly property real pad: ui.s(20)
 
   // ElevenLabs audio tags ([chuckles], [low, sultry] ...) are for the voice only, never shown; while a reply streams,
   // a half-arrived tag at the end is hidden too. Same pattern as _TAG in q_voice.py.
@@ -613,31 +633,65 @@ Item {
     return m ? [m[1].trim(), (s || "").slice(m[0].length)] : ["", s || ""]
   }
 
-  // body: flat panel fill, gold hairline (gradient and nebula glow removed 2026-11-12)
-  Rectangle {
+  // body: frosted glass. The wallpaper's thumbnail, cover-scaled to this screen like the wallpaper itself and
+  // blurred once at a quarter of the size (a cached layer: it only re-renders when the wallpaper changes), shows
+  // through a dark scrim; it stays put while the drawer slides. No still (a live wallpaper): the flat panel colour.
+  // where this panel sits on its screen (the bar window covers the screen): summed up the parent chain, so the
+  // binding follows the drawer's slide and any re-layout
+  readonly property point scr: { let x = 0, y = 0; for (let p = chat; p; p = p.parent) { x += p.x; y += p.y } return Qt.point(x, y) }
+  ClippingRectangle {
+    id: surface
+    z: -2
     anchors.fill: parent
-    radius: chat.radius
-    color: Theme.colors.panel
+    radius: ui.rLg
+    color: ui.flat
+    Item {
+      id: backdrop
+      visible: ui.hasWall
+      x: -chat.scr.x; y: -chat.scr.y
+      width: metrics.screenW; height: metrics.screenH
+      // decoded tiny (already soft when scaled up), then blurred; the software renderer has no shader effects, so
+      // there it shows the soft picture alone
+      layer.enabled: visible && GraphicsInfo.api !== GraphicsInfo.Software
+      layer.smooth: true
+      layer.textureSize: Qt.size(Math.max(1, Math.round(width / 4)), Math.max(1, Math.round(height / 4)))
+      layer.effect: MultiEffect { blurEnabled: true; blur: 1.0; blurMax: 32; saturation: 0.1 }
+      Image {
+        anchors.fill: parent
+        source: ui.thumb
+        sourceSize.width: 192
+        fillMode: Image.PreserveAspectCrop
+        asynchronous: true
+        smooth: true
+      }
+    }
+    Rectangle { anchors.fill: parent; color: ui.scrim }
   }
-  Rectangle {
+  Rectangle {                                   // hairline edge
+    z: -1
     anchors.fill: parent
-    radius: chat.radius
+    radius: ui.rLg
     color: "transparent"
     border.width: 1
-    border.color: chat.goldDim
+    border.color: ui.hairline
   }
 
-  // header: big portrait with the galaxy ring on the left, the name and status line beside it
+  // header (redesign 2026-12-19): the portrait disc with its thin state ring on the left; beside it one quiet line
+  // (Q · status | Voice | Model) and under it the agents as small round chips; usage and the agent count top right.
   // root.showLion false (local.js): no portrait, a zero-width avatar keeps the header compact and its timers stopped
+  readonly property real headH: Math.max(avatar.height, headCol.implicitHeight)
   LionAvatar {
     id: avatar
     visible: root.showLion
-    width: root.showLion ? Math.round(Math.min(metrics.s(290), chat.height * 0.23)) : 0
-    height: root.showLion ? width : metrics.s(110)
+    width: root.showLion ? Math.round(Math.min(ui.s(104), chat.height * 0.14)) : 0
+    height: root.showLion ? width : 0
     x: chat.pad
-    y: metrics.s(24)
-    restColor: chat.gold
-    restOpacity: 0.8
+    y: chat.pad
+    restColor: ui.alpha(ui.ink, 0.14)
+    restOpacity: 1
+    accentColor: ui.accent
+    speakColor: ui.inkDim
+    errorColor: ui.error
     // the idle yawn: every 20 s while the panel is open and no typed turn is in flight, for as long as no message
     // comes (Beck, 2026-10-06); only a message, sent or received, starts the wait over
     idleYawn: chat.isOpen && !chat.busy
@@ -657,96 +711,159 @@ Item {
       }
     }
   }
-  Text {
-    id: title
-    x: avatar.x + avatar.width + metrics.spacingLarge
-    y: avatar.y + (avatar.height - height - statusRow.height) / 2
-    text: "Q"
-    color: chat.gold
-    font.family: "Noto Sans"
-    font.weight: Font.DemiBold
-    font.pixelSize: metrics.s(36)
-    font.letterSpacing: metrics.s(4)
-  }
-  Row {
-    id: statusRow
-    x: title.x
-    y: title.y + title.height
-    spacing: metrics.s(8)
-    Rectangle {
-      id: dot
-      anchors.verticalCenter: parent.verticalCenter
-      width: metrics.s(7); height: width; radius: width / 2
-      color: chat.statusColor
-      SequentialAnimation on opacity {
-        running: chat.status === "listening" || chat.status === "speaking"
-        loops: Animation.Infinite
-        NumberAnimation { to: 0.35; duration: 600 }
-        NumberAnimation { to: 1.0; duration: 600 }
-        onRunningChanged: if (!running) dot.opacity = 1
-      }
-    }
-    Text {
-      text: chat.status === "transcribing" ? "decoding" : chat.status || (chat.typedPending ? "thinking" : "idle")
-      color: chat.inkDim
-      font.family: "monospace"
-      font.pixelSize: metrics.s(12)
-      font.letterSpacing: metrics.s(3)
-      font.capitalization: Font.AllUppercase
-    }
-    // voice switch: off = replies arrive as text only, nothing is synthesized or played (q_voice.py voice_on)
-    Rectangle {
-      anchors.verticalCenter: parent.verticalCenter
-      width: voiceLbl.implicitWidth + metrics.s(14); height: voiceLbl.implicitHeight + metrics.s(4)
-      radius: height / 2
-      color: voiceHover.containsMouse ? Qt.rgba(0.83, 0.69, 0.38, 0.14) : "transparent"
-      border.width: 1; border.color: chat.voiceOn ? chat.gold : chat.goldDim
+
+
+  Column {
+    id: headCol
+    x: avatar.x + avatar.width + (root.showLion ? ui.sp4 : 0)
+    y: chat.pad + (chat.headH - implicitHeight) / 2
+    width: parent.width - chat.pad - x
+    spacing: ui.sp2
+    Row {
+      id: statusRow
+      height: ui.s(30)
+      spacing: ui.sp2
       Text {
-        id: voiceLbl
-        anchors.centerIn: parent
-        text: chat.voiceOn ? "󰕾 VOICE" : "󰖁 TEXT"
-        color: chat.voiceOn ? chat.gold : chat.inkMute
-        font.family: "monospace"; font.pixelSize: metrics.s(11); font.letterSpacing: metrics.s(1)
-      }
-      MouseArea { id: voiceHover; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-        onClicked: chat.setVoice(!chat.voiceOn) }
-    }
-    // model switch (Beck, 2026-11-18): shows this machine's panel model; click for the four choices, pick one.
-    // q_voice.py model <name> patches the panel's gateway session (opus = the default, which may fall back)
-    Rectangle {
-      anchors.verticalCenter: parent.verticalCenter
-      width: modelLbl.implicitWidth + metrics.s(14); height: modelLbl.implicitHeight + metrics.s(4)
-      radius: height / 2
-      color: modelHover.containsMouse || chat.modelPick ? Qt.rgba(0.83, 0.69, 0.38, 0.14) : "transparent"
-      border.width: 1; border.color: chat.modelBusy ? chat.goldDim : chat.gold
-      Text {
-        id: modelLbl
-        anchors.centerIn: parent
-        text: "󰚩 " + (chat.modelBusy ? "…" : (chat.modelNames[chat.panelModel] || chat.panelModel || "MODEL").toUpperCase())
-        color: chat.gold
-        font.family: "monospace"; font.pixelSize: metrics.s(11); font.letterSpacing: metrics.s(1)
-      }
-      MouseArea { id: modelHover; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-        onClicked: chat.modelPick = !chat.modelPick }
-    }
-    Repeater {
-      model: chat.modelPick ? Object.keys(chat.modelNames).filter(k => k !== chat.panelModel) : []
-      Rectangle {
-        required property string modelData
+        id: title
         anchors.verticalCenter: parent.verticalCenter
-        width: pickLbl.implicitWidth + metrics.s(14); height: pickLbl.implicitHeight + metrics.s(4)
-        radius: height / 2
-        color: pickHover.containsMouse ? Qt.rgba(0.83, 0.69, 0.38, 0.14) : "transparent"
-        border.width: 1; border.color: chat.goldDim
-        Text {
-          id: pickLbl
-          anchors.centerIn: parent
-          text: chat.modelNames[parent.modelData].toUpperCase()
-          color: pickHover.containsMouse ? chat.gold : chat.inkMute
-          font.family: "monospace"; font.pixelSize: metrics.s(11); font.letterSpacing: metrics.s(1)
+        text: "Q"
+        color: ui.ink
+        font.family: ui.font
+        font.weight: Font.Bold
+        font.pixelSize: ui.tLg
+      }
+      Text {
+        anchors.verticalCenter: parent.verticalCenter
+        text: "·"
+        color: ui.inkMute
+        font.family: ui.font; font.pixelSize: ui.tSm
+      }
+      // with no portrait the ring sits here; a still dot stands in for it otherwise only while there's an error
+      QBusyRing {
+        anchors.verticalCenter: parent.verticalCenter
+        width: ui.s(12); height: width
+        stroke: Math.max(1.5, ui.s(2))
+        running: !root.showLion && chat.working
+        color: ui.accent
+        animate: chat.isOpen
+      }
+      Rectangle {
+        id: dot
+        visible: chat.status === "error" || (!root.showLion && !chat.working && chat.status !== "")
+        anchors.verticalCenter: parent.verticalCenter
+        width: ui.s(7); height: width; radius: width / 2
+        color: chat.statusColor
+      }
+      Text {
+        anchors.verticalCenter: parent.verticalCenter
+        text: ({ listening: "Listening", transcribing: "Decoding…", thinking: "Thinking…", speaking: "Speaking",
+                 error: "Error" })[chat.status] || (chat.status ? chat.status.charAt(0).toUpperCase() + chat.status.slice(1)
+                                                    : chat.typedPending ? "Thinking…" : "Idle")
+        color: chat.status === "" && !chat.typedPending ? ui.inkMute : chat.statusColor
+        font.family: ui.font; font.pixelSize: ui.tSm; font.weight: Font.DemiBold
+        Behavior on color { ColorAnimation { duration: ui.std } }
+      }
+      Item { width: ui.sp1; height: 1 }
+      Rectangle { width: 1; height: ui.s(16); color: ui.hairline; anchors.verticalCenter: parent.verticalCenter }
+      // voice switch: off = replies arrive as text only, nothing is synthesized or played (q_voice.py voice_on)
+      QHeadButton {
+        anchors.verticalCenter: parent.verticalCenter
+        icon: chat.voiceOn ? "󰕾" : "󰖁"
+        label: chat.voiceOn ? "Voice" : "Text"
+        tint: chat.voiceOn ? ui.inkDim : ui.inkMute
+        onClicked: chat.setVoice(!chat.voiceOn)
+      }
+      Rectangle { width: 1; height: ui.s(16); color: ui.hairline; anchors.verticalCenter: parent.verticalCenter }
+      // model switch (Beck, 2026-11-18): shows this machine's panel model; click for the four choices, pick one.
+      // q_voice.py model <name> patches the panel's gateway session (opus = the default, which may fall back)
+      QHeadButton {
+        id: modelBtn
+        anchors.verticalCenter: parent.verticalCenter
+        readonly property string name: chat.modelNames[chat.panelModel] || chat.panelModel || "Model"
+        label: chat.modelBusy ? "…" : name.charAt(0).toUpperCase() + name.slice(1)
+        trail: chat.modelPick ? "󰅃" : "󰅀"
+        tint: chat.modelBusy ? ui.inkMute : ui.inkDim
+        active: chat.modelPick
+        onClicked: chat.modelPick = !chat.modelPick
+      }
+      Repeater {
+        model: chat.modelPick ? Object.keys(chat.modelNames).filter(k => k !== chat.panelModel) : []
+        QHeadButton {
+          required property string modelData
+          anchors.verticalCenter: parent.verticalCenter
+          readonly property string name: chat.modelNames[modelData] || modelData
+          label: name.charAt(0).toUpperCase() + name.slice(1)
+          tint: ui.inkMute
+          onClicked: chat.setModel(modelData)
         }
-        MouseArea { id: pickHover; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-          onClicked: chat.setModel(parent.modelData) }
+      }
+    }
+    // background agents: a small round chip each (icon, thin busy ring while it works). Hover one for what it is
+    // (top right), click it for its card under the header.
+    Flickable {
+      id: agentDock
+      visible: chat.shownAgents.length > 0
+      width: parent.width
+      height: chat.agentTile + ui.sp1
+      contentWidth: dockFlow.implicitWidth
+      clip: true
+      flickableDirection: Flickable.HorizontalFlick
+      boundsBehavior: Flickable.StopAtBounds
+      Row {
+        id: dockFlow
+        y: ui.sp1 / 2
+        spacing: ui.sp2
+        Repeater {
+          model: chat.shownAgents
+          Item {
+            id: tileItem
+            required property var modelData
+            readonly property bool open: chat.openAgent === modelData.id
+            readonly property bool live: modelData.status === "running"
+            readonly property color tint: chat.agentTint(modelData)
+            width: chat.agentTile; height: chat.agentTile
+            Rectangle {
+              id: face
+              anchors.fill: parent
+              radius: width / 2
+              color: tileItem.open ? ui.accentSoft : tileHover.hovered ? ui.fillHover : ui.fill
+              border.width: tileItem.open ? 1 : 0
+              border.color: ui.accentLine
+              Behavior on color { ColorAnimation { duration: ui.quick } }
+              Text {
+                anchors.centerIn: parent
+                text: chat.agentIcon(tileItem.modelData)
+                color: tileItem.live || tileItem.open ? ui.accent : ui.inkDim
+                font.family: ui.icons
+                font.pixelSize: Math.round(chat.agentTile * 0.5)
+              }
+            }
+            QBusyRing {                    // working: the panel's one busy ring round the chip
+              anchors.fill: parent
+              anchors.margins: -ui.s(2)
+              stroke: Math.max(1.5, ui.s(2))
+              running: tileItem.live
+              color: ui.accent
+              trackColor: "transparent"
+              animate: chat.isOpen
+            }
+            Rectangle {                    // finished, queued or failed: a small still dot, bottom right
+              visible: !tileItem.live
+              x: parent.width - width + ui.s(1); y: parent.height - height + ui.s(1)
+              width: ui.s(8); height: width; radius: width / 2
+              color: tileItem.tint
+            }
+            HoverHandler {
+              id: tileHover
+              cursorShape: Qt.PointingHandCursor
+              onHoveredChanged: {
+                if (hovered) chat.hoverAgent = tileItem.modelData
+                else if (chat.hoverAgent && chat.hoverAgent.id === tileItem.modelData.id) chat.hoverAgent = null
+              }
+            }
+            TapHandler { onTapped: chat.openAgent = tileItem.open ? "" : tileItem.modelData.id }
+          }
+        }
       }
     }
   }
@@ -818,159 +935,76 @@ Item {
   }
   Timer { interval: 60000; repeat: true; running: chat.isOpen; triggeredOnStart: true
     onTriggered: if (!usageRead.running) usageRead.running = true }
-  Text {
-    id: usageLbl
+  // top right: plan usage on the first line, the agents' count (or the hovered agent) under it
+  Column {
+    id: headRight
     z: 5
     anchors.right: parent.right; anchors.rightMargin: chat.pad
-    y: metrics.s(8)
-    readonly property var u: chat.usage
-    readonly property var sc: u && u.scoped && u.scoped.length ? u.scoped[0] : null
-    text: !u ? "USAGE  ..."
-        : !u.ok ? "USAGE  ?" + (usageHover.containsMouse ? "  " + u.err : "")
-        : usageHover.containsMouse
-          ? "RESETS  5H " + chat.usageWhen(u.h5) + "  ·  WK " + chat.usageWhen(u.week)
-          : "5H" + chat.usagePct(u.h5) + "  ·  WK" + chat.usagePct(u.week)
-            + (sc ? "  ·  " + sc.name.toUpperCase() + chat.usagePct(sc) : "")
-    color: u && u.ok && !u.stale
-           ? ((u.h5 && u.h5.pct >= 90) || (u.week && u.week.pct >= 90) ? chat.gold : chat.goldDim)
-           : chat.inkMute
-    font.family: "monospace"; font.pixelSize: metrics.fontTiny; font.letterSpacing: metrics.s(1)
-    MouseArea { id: usageHover; anchors.fill: parent; hoverEnabled: true }
-  }
-  // background agents: a little round icon each in the header's top right, beside the name. Hover one for what
-  // it is, click it for its card under the header; a working agent gets the comet ring like the portrait.
-  readonly property real agentTile: metrics.s(56)
-  property var hoverAgent: null
-  Item {
-    id: agentDock
-    visible: chat.shownAgents.length > 0
-    x: Math.max(title.x + title.width, statusRow.x + statusRow.width) + metrics.spacingLarge
-    y: avatar.y + metrics.s(6)
-    width: parent.width - chat.pad - x
-    height: avatar.height - metrics.s(6)
-
+    y: headCol.y + ui.s(5)
+    spacing: ui.sp1
+    opacity: chat.modelPick ? 0 : 1                 // the model choices may run under it
+    Behavior on opacity { NumberAnimation { duration: ui.quick } }
     Text {
-      id: dockHead
+      id: usageLbl
       anchors.right: parent.right
-      width: Math.min(implicitWidth, parent.width)
-      elide: Text.ElideLeft
-      text: chat.hoverAgent ? chat.hoverAgent.label + " · " + chat.agentWhen(chat.hoverAgent)
-          : "AGENTS  " + [chat.agentsRunning ? chat.agentsRunning + " running" : "",
-                          chat.agentsQueued ? chat.agentsQueued + " queued" : "",
-                          (chat.shownAgents.length - chat.agentsRunning - chat.agentsQueued - chat.agentsFailed) ? (chat.shownAgents.length - chat.agentsRunning - chat.agentsQueued - chat.agentsFailed) + " done" : "",
-                          chat.agentsFailed ? chat.agentsFailed + " failed" : ""].filter(x => x).join(" · ")
-      color: chat.hoverAgent ? chat.inkDim : chat.goldDim
-      font.family: "monospace"; font.pixelSize: metrics.fontTiny; font.letterSpacing: chat.hoverAgent ? 0 : metrics.s(1)
+      readonly property var u: chat.usage
+      readonly property var sc: u && u.scoped && u.scoped.length ? u.scoped[0] : null
+      readonly property bool high: !!(u && u.ok && ((u.h5 && u.h5.pct >= 90) || (u.week && u.week.pct >= 90)))
+      text: !u ? "Usage …"
+          : !u.ok ? "Usage ?" + (usageHover.containsMouse ? "  " + u.err : "")
+          : usageHover.containsMouse
+            ? "Resets  5h " + chat.usageWhen(u.h5) + "  ·  Week " + chat.usageWhen(u.week)
+            : "5h " + chat.usagePct(u.h5).trim() + "  ·  Week " + chat.usagePct(u.week).trim()
+              + (sc ? "  ·  " + sc.name + " " + chat.usagePct(sc).trim() : "")
+      color: high ? ui.attention : u && u.ok && !u.stale ? ui.inkDim : ui.inkMute
+      font.family: ui.font; font.pixelSize: ui.tXs
+      font.features: { "tnum": 1 }
+      MouseArea { id: usageHover; anchors.fill: parent; hoverEnabled: true }
     }
-
-    Flickable {
-      y: dockHead.height + metrics.s(10)
-      width: parent.width
-      height: parent.height - y
-      contentHeight: dockFlow.implicitHeight
-      clip: true
-      boundsBehavior: Flickable.StopAtBounds
-      Flow {
-        id: dockFlow
-        width: parent.width
-        layoutDirection: Qt.RightToLeft
-        spacing: metrics.s(6)
-        Repeater {
-          model: chat.shownAgents
-          Item {
-            id: tileItem
-            required property var modelData
-            readonly property bool open: chat.openAgent === modelData.id
-            readonly property bool live: modelData.status === "running"
-            readonly property color tint: chat.agentTint(modelData)
-            width: chat.agentTile + metrics.s(14)
-            height: chat.agentTile + tileCap.height + metrics.s(6)
-
-            Rectangle {
-              id: face
-              anchors.horizontalCenter: parent.horizontalCenter
-              width: chat.agentTile; height: width; radius: width / 2
-              color: tileItem.open ? Theme.colors.inset
-                   : tileHover.hovered ? Theme.colors.inset : Theme.colors.panelDeep
-              border.width: tileItem.open ? 2 : 1
-              border.color: tileItem.open ? chat.gold : Qt.rgba(tileItem.tint.r, tileItem.tint.g, tileItem.tint.b, tileItem.live ? 0.25 : 0.55)
-              scale: tileHover.hovered ? 1.06 : 1
-              Behavior on scale { NumberAnimation { duration: 120 } }
-              Behavior on color { ColorAnimation { duration: 150 } }
-              Text {
-                anchors.centerIn: parent
-                text: chat.agentIcon(tileItem.modelData)
-                color: tileItem.live || tileItem.open ? chat.gold : chat.goldDim
-                font.family: "Symbols Nerd Font"
-                font.pixelSize: Math.round(chat.agentTile * 0.46)
-              }
-              // working: a small violet-to-pink comet round the rim (painted once, spun on the render thread)
-              Canvas {
-                id: tileSweep
-                anchors.fill: parent
-                anchors.margins: -metrics.s(2)
-                visible: tileItem.live
-                onWidthChanged: requestPaint()
-                onPaint: {
-                  let ctx = getContext("2d")
-                  ctx.reset()
-                  if (width < 8) return
-                  let lw = metrics.s(2.5), r = width / 2 - lw, c = width / 2, n = 48, span = Math.PI * 1.2
-                  for (let i = 0; i < n; i++) {
-                    ctx.strokeStyle = chat.violet   // flat arc, no colour or alpha ramp
-                    ctx.lineWidth = lw
-                    ctx.beginPath(); ctx.arc(c, c, r, -Math.PI / 2 + span * i / n, -Math.PI / 2 + span * (i + 1.4) / n, false); ctx.stroke()
-                  }
-                }
-                RotationAnimator on rotation {
-                  running: tileSweep.visible && chat.isOpen
-                  from: 0; to: 360; duration: 1600; loops: Animation.Infinite
-                }
-              }
-              Rectangle {                // status dot, bottom right
-                x: parent.width * 0.78 - width / 2; y: parent.height * 0.78 - height / 2
-                width: metrics.s(11); height: width; radius: width / 2
-                color: tileItem.tint
-                border.width: metrics.s(2); border.color: Theme.colors.panelDeep
-                SequentialAnimation on opacity {
-                  running: tileItem.live && chat.isOpen
-                  loops: Animation.Infinite
-                  NumberAnimation { to: 0.4; duration: 700 }
-                  NumberAnimation { to: 1.0; duration: 700 }
-                }
-              }
-            }
-            Text {
-              id: tileCap
-              anchors.top: face.bottom; anchors.topMargin: metrics.s(4)
-              width: parent.width
-              horizontalAlignment: Text.AlignHCenter
-              elide: Text.ElideRight
-              text: (tileItem.modelData.label || "").split(/[:—-]/)[0].trim()
-              color: tileItem.open ? chat.ink : chat.inkMute
-              font.family: "monospace"; font.pixelSize: metrics.s(10)
-            }
-            HoverHandler {
-              id: tileHover
-              cursorShape: Qt.PointingHandCursor
-              onHoveredChanged: {
-                if (hovered) chat.hoverAgent = tileItem.modelData
-                else if (chat.hoverAgent && chat.hoverAgent.id === tileItem.modelData.id) chat.hoverAgent = null
-              }
-            }
-            TapHandler { onTapped: chat.openAgent = tileItem.open ? "" : tileItem.modelData.id }
-          }
-        }
+    Row {
+      id: dockHead
+      visible: chat.shownAgents.length > 0
+      anchors.right: parent.right
+      spacing: ui.sp1 + ui.s(2)
+      Text {
+        anchors.verticalCenter: parent.verticalCenter
+        text: String.fromCodePoint(0xf0328)
+        color: chat.agentsRunning ? ui.accent : ui.inkMute
+        font.family: ui.icons; font.pixelSize: ui.tSm
+      }
+      Text {
+        anchors.verticalCenter: parent.verticalCenter
+        width: Math.min(implicitWidth, chat.width * 0.42)
+        elide: Text.ElideLeft
+        text: chat.hoverAgent ? chat.hoverAgent.label + " · " + chat.agentWhen(chat.hoverAgent)
+            : [chat.agentsRunning ? chat.agentsRunning + (chat.agentsRunning === 1 ? " agent running" : " agents running") : "",
+               chat.agentsQueued ? chat.agentsQueued + " queued" : "",
+               (chat.shownAgents.length - chat.agentsRunning - chat.agentsQueued - chat.agentsFailed) ? (chat.shownAgents.length - chat.agentsRunning - chat.agentsQueued - chat.agentsFailed) + " done" : "",
+               chat.agentsFailed ? chat.agentsFailed + " failed" : ""].filter(x => x).join(" · ")
+        color: chat.hoverAgent ? ui.ink : ui.inkDim
+        font.family: ui.font; font.pixelSize: ui.tXs
+        font.features: { "tnum": 1 }
       }
     }
   }
+  readonly property real agentTile: ui.s(28)
+  property var hoverAgent: null
 
   // workspace tabs (Beck, 2026-12-03): click to switch, double-click to rename, + for a new one, x twice to delete.
   // Keys in the input: Ctrl+PgUp / Ctrl+PgDn previous / next, Alt+1..9 by position, Ctrl+T new.
+  // Look (2026-12-19): plain text tabs on a hairline; the active one gets a soft raised fill, a 2 px accent underline
+  // and its x; unread is a small dot after the name.
+  Rectangle {                                   // the strip's hairline, full width
+    x: chat.pad
+    y: wsStrip.y + wsStrip.height - 1
+    width: parent.width - 2 * chat.pad
+    height: 1
+    color: ui.hairline
+  }
   Flickable {
     id: wsStrip
     x: chat.pad
-    y: avatar.y + avatar.height + metrics.s(10)
+    y: chat.pad + chat.headH + ui.sp3
     width: parent.width - 2 * chat.pad
     height: wsRow.height
     contentWidth: wsRow.width
@@ -978,37 +1012,71 @@ Item {
     boundsBehavior: Flickable.StopAtBounds
     Row {
       id: wsRow
-      spacing: metrics.s(6)
+      spacing: ui.sp1
       Repeater {
         model: chat.wsList
-        Rectangle {
+        Item {
           id: wsTab
           required property var modelData
           required property int index
           readonly property bool here: modelData.id === chat.wsCurrent
           readonly property bool editing: chat.wsEditing === modelData.id
-          height: metrics.s(24)
-          width: (editing ? Math.max(metrics.s(90), wsRename.contentWidth + metrics.s(18)) : wsLbl.implicitWidth + metrics.s(18))
-                 + (xBtn.visible ? xBtn.width + metrics.s(2) : 0)
-          radius: height / 2
-          color: here ? Qt.rgba(0.83, 0.69, 0.38, 0.16) : wsHover.containsMouse ? Qt.rgba(1, 1, 1, 0.06) : "transparent"
-          border.width: 1
-          border.color: chat.wsArmed === modelData.id ? chat.crimsonHi : here ? chat.gold : chat.goldDim
-          Text {
+          readonly property bool armed: chat.wsArmed === modelData.id
+          readonly property bool unread: !!chat.wsUnread[modelData.id] && !here
+          height: ui.s(34)
+          width: (editing ? Math.max(ui.s(110), wsRename.contentWidth + ui.sp3 * 2)
+                          : wsLbl.implicitWidth + ui.sp3 * 2 + (unreadDot.visible ? unreadDot.width + ui.sp2 : 0))
+                 + (xBtn.visible ? xBtn.width + ui.sp2 : 0)
+          Rectangle {                              // soft fill, rounded at the top only
+            anchors.fill: parent
+            anchors.bottomMargin: 1
+            topLeftRadius: ui.rSm; topRightRadius: ui.rSm
+            color: wsTab.here || wsTab.editing ? ui.fill : wsHover.containsMouse || xHover.containsMouse ? ui.alpha(ui.ink, 0.04) : "transparent"
+            Behavior on color { ColorAnimation { duration: ui.quick } }
+          }
+          Rectangle {                              // the active underline, on the strip's hairline
+            anchors.bottom: parent.bottom
+            width: parent.width; height: Math.max(2, ui.s(2))
+            radius: height / 2
+            color: wsTab.armed ? ui.error : ui.accent
+            opacity: wsTab.here || wsTab.editing ? 1 : 0
+            Behavior on opacity { NumberAnimation { duration: ui.std } }
+          }
+          Row {
             id: wsLbl
             visible: !wsTab.editing
-            x: metrics.s(9); anchors.verticalCenter: parent.verticalCenter
-            text: (wsTab.index < 9 ? (wsTab.index + 1) + " " : "") + (wsTab.modelData.name || wsTab.modelData.id).toUpperCase()
-            color: wsTab.here ? chat.gold : chat.inkMute
-            font.family: "monospace"; font.pixelSize: metrics.s(11); font.letterSpacing: metrics.s(1)
+            x: ui.sp3; anchors.verticalCenter: parent.verticalCenter
+            spacing: ui.sp1 + ui.s(2)
+            Text {
+              visible: wsTab.index < 9
+              text: wsTab.index + 1
+              color: ui.inkMute
+              font.family: ui.font; font.pixelSize: ui.tSm
+              font.features: { "tnum": 1 }
+            }
+            Text {
+              text: wsTab.modelData.name || wsTab.modelData.id
+              color: wsTab.here ? ui.ink : wsHover.containsMouse ? ui.ink : ui.inkDim
+              font.family: ui.font; font.pixelSize: ui.tSm
+              font.weight: wsTab.here ? Font.DemiBold : Font.Normal
+              Behavior on color { ColorAnimation { duration: ui.quick } }
+            }
+          }
+          Rectangle {                              // unread: a reply came in while this tab was hidden
+            id: unreadDot
+            visible: wsTab.unread && !wsTab.editing
+            x: wsLbl.x + wsLbl.implicitWidth + ui.sp2
+            anchors.verticalCenter: parent.verticalCenter
+            width: ui.s(6); height: width; radius: width / 2
+            color: ui.attention
           }
           TextInput {
             id: wsRename
             visible: wsTab.editing
-            x: metrics.s(9); anchors.verticalCenter: parent.verticalCenter
-            width: parent.width - metrics.s(18)
-            color: chat.ink; selectionColor: chat.crimsonHi
-            font.family: "monospace"; font.pixelSize: metrics.s(11)
+            x: ui.sp3; anchors.verticalCenter: parent.verticalCenter
+            width: parent.width - ui.sp3 * 2
+            color: ui.ink; selectionColor: chat.crimsonHi
+            font.family: ui.font; font.pixelSize: ui.tSm
             maximumLength: 40
             onVisibleChanged: if (visible) { text = wsTab.modelData.name || ""; selectAll(); forceActiveFocus() }
             Keys.onReturnPressed: chat.renameWs(wsTab.modelData.id, text)
@@ -1016,17 +1084,10 @@ Item {
             Keys.onEscapePressed: { chat.wsEditing = ""; input.forceActiveFocus() }
             onActiveFocusChanged: if (!activeFocus && wsTab.editing) chat.wsEditing = ""
           }
-          Rectangle {                              // unread: a reply came in while this tab was hidden
-            visible: !!chat.wsUnread[wsTab.modelData.id] && !wsTab.here
-            width: metrics.s(7); height: width; radius: width / 2
-            color: chat.violet
-            anchors.right: parent.right; anchors.top: parent.top
-            anchors.rightMargin: metrics.s(1); anchors.topMargin: metrics.s(-1)
-          }
           MouseArea {
             id: wsHover
             anchors.fill: parent
-            anchors.rightMargin: xBtn.visible ? xBtn.width : 0
+            anchors.rightMargin: xBtn.visible ? xBtn.width + ui.sp2 : 0
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
             enabled: !wsTab.editing
@@ -1035,38 +1096,51 @@ Item {
           }
           Text {
             id: xBtn
-            visible: wsTab.modelData.id !== "main" && !wsTab.editing && (wsHover.containsMouse || xHover.containsMouse || chat.wsArmed === wsTab.modelData.id)
-            anchors.right: parent.right; anchors.rightMargin: metrics.s(7)
+            visible: wsTab.modelData.id !== "main" && !wsTab.editing && (wsTab.here || wsHover.containsMouse || xHover.containsMouse || wsTab.armed)
+            anchors.right: parent.right; anchors.rightMargin: ui.sp3
             anchors.verticalCenter: parent.verticalCenter
-            text: chat.wsArmed === wsTab.modelData.id ? "DELETE?" : "×"
-            color: xHover.containsMouse || chat.wsArmed === wsTab.modelData.id ? chat.crimsonHi : chat.inkMute
-            font.family: "monospace"; font.pixelSize: metrics.s(11)
-            MouseArea { id: xHover; anchors.fill: parent; anchors.margins: -metrics.s(3); hoverEnabled: true
+            text: wsTab.armed ? "Delete?" : "×"
+            color: xHover.containsMouse || wsTab.armed ? ui.error : ui.inkMute
+            font.family: ui.font; font.pixelSize: wsTab.armed ? ui.tXs : ui.tMd
+            font.weight: wsTab.armed ? Font.DemiBold : Font.Normal
+            MouseArea { id: xHover; anchors.fill: parent; anchors.margins: -ui.s(4); hoverEnabled: true
               cursorShape: Qt.PointingHandCursor; onClicked: chat.deleteWs(wsTab.modelData.id) }
           }
         }
       }
-      Rectangle {                                  // + : name a new workspace
-        height: metrics.s(24)
-        width: chat.wsEditing === "+" ? Math.max(metrics.s(120), wsNew.contentWidth + metrics.s(18)) : height
-        radius: height / 2
-        color: plusHover.containsMouse ? Qt.rgba(1, 1, 1, 0.06) : "transparent"
-        border.width: 1; border.color: chat.wsEditing === "+" ? chat.gold : chat.goldDim
+      Item {                                       // + : name a new workspace
+        height: ui.s(34)
+        width: chat.wsEditing === "+" ? Math.max(ui.s(130), wsNew.contentWidth + ui.sp3 * 2) : height
+        Rectangle {
+          anchors.fill: parent
+          anchors.margins: chat.wsEditing === "+" ? 0 : ui.s(4)
+          anchors.bottomMargin: chat.wsEditing === "+" ? 1 : ui.s(4)
+          radius: chat.wsEditing === "+" ? 0 : ui.rSm
+          topLeftRadius: ui.rSm; topRightRadius: ui.rSm
+          color: chat.wsEditing === "+" ? ui.fill : plusHover.containsMouse ? ui.fillHover : "transparent"
+          Behavior on color { ColorAnimation { duration: ui.quick } }
+        }
+        Rectangle {
+          visible: chat.wsEditing === "+"
+          anchors.bottom: parent.bottom
+          width: parent.width; height: Math.max(2, ui.s(2)); radius: height / 2
+          color: ui.accent
+        }
         Text {
           visible: chat.wsEditing !== "+"
           anchors.centerIn: parent
-          text: "+"; color: plusHover.containsMouse ? chat.gold : chat.inkMute
-          font.family: "monospace"; font.pixelSize: metrics.s(13)
+          text: "+"; color: plusHover.containsMouse ? ui.ink : ui.inkMute
+          font.family: ui.font; font.pixelSize: ui.tLg; font.weight: Font.Light
         }
         TextInput {
           id: wsNew
           visible: chat.wsEditing === "+"
-          x: metrics.s(9); anchors.verticalCenter: parent.verticalCenter
-          width: parent.width - metrics.s(18)
-          color: chat.ink; selectionColor: chat.crimsonHi
-          font.family: "monospace"; font.pixelSize: metrics.s(11)
+          x: ui.sp3; anchors.verticalCenter: parent.verticalCenter
+          width: parent.width - ui.sp3 * 2
+          color: ui.ink; selectionColor: chat.crimsonHi
+          font.family: ui.font; font.pixelSize: ui.tSm
           maximumLength: 40
-          Text { visible: !parent.text; text: "name"; color: chat.inkMute; font: parent.font }
+          Text { visible: !parent.text; text: "Name"; color: ui.inkMute; font: parent.font }
           onVisibleChanged: if (visible) { text = ""; forceActiveFocus() }
           Keys.onReturnPressed: chat.newWs(text)
           Keys.onEnterPressed: chat.newWs(text)
@@ -1081,23 +1155,24 @@ Item {
 
   Item {                                        // invisible spacer: where the header ends and the log begins
     id: divider
-    y: wsStrip.y + wsStrip.height + metrics.s(8)
+    y: wsStrip.y + wsStrip.height + ui.s(8)
     width: parent.width; height: 1
   }
 
   // where the log ends: above the attachments, else the input; it starts under the open agent's card, if any
   readonly property real dockTop: attachRow.visible ? attachRow.y : inputBar.y
-  readonly property real logBottom: dockTop - metrics.s(12)
+  readonly property real logBottom: dockTop - ui.s(12)
 
   // conversation
+  readonly property real qGutter: ui.s(26)           // Q's replies: the accent "Q" sits in this gutter, text beside it
   ListView {
     id: log
-    x: metrics.s(22)
-    y: tray.visible ? tray.y + tray.height + metrics.s(14) : divider.y + metrics.s(18)
-    width: parent.width - metrics.s(44)
+    x: chat.pad
+    y: tray.visible ? tray.y + tray.height + ui.sp3 : divider.y + ui.sp2
+    width: parent.width - 2 * chat.pad
     height: chat.logBottom - y
     clip: true
-    spacing: metrics.s(12)
+    spacing: ui.sp4
     model: messages
     boundsBehavior: Flickable.StopAtBounds
     onMovementEnded: chat.follow = atYEnd
@@ -1134,7 +1209,7 @@ Item {
             let img = chat.eqHtml(eq, body.width)
             if (!img) { out += esc(eq.text); continue }
             if (eq.display) {                // its own indented block, which takes the place of the line breaks around it
-              out = out.replace(/<br>$/, "") + "<p style=\"margin: 0 0 0 " + metrics.s(18) + "px\">" + img + "</p>"
+              out = out.replace(/<br>$/, "") + "<p style=\"margin: 0 0 0 " + ui.s(18) + "px\">" + img + "</p>"
               eatNl = true
             } else out += img
             continue
@@ -1178,36 +1253,37 @@ Item {
       readonly property int mdCut: (row.md && row.cut >= 0) ? Md.safeCut(row.shown, Math.min(row.cut, row.shown.length)) : -1
       readonly property string mdMain: row.md ? (row.mdCut >= 0 ? row.shown.slice(0, row.mdCut) : row.shown) : ""
       readonly property string mdDim: row.mdCut >= 0 ? row.shown.slice(row.mdCut) : ""
-      readonly property var mainR: row.md ? Md.render(row.mdMain, { c: chat.mdColors, px: metrics.s(15), pending: row.pending && row.mdDim.trim() === "" })
+      readonly property var mainR: row.md ? Md.render(row.mdMain, { c: chat.mdColors, px: ui.s(15), pending: row.pending && row.mdDim.trim() === "" })
                                           : ({ blocks: [], plain: "", wide: false })
-      readonly property var dimR: row.mdDim.trim() !== "" ? Md.render(row.mdDim, { c: chat.mdColors, px: metrics.s(15), pending: row.pending })
+      readonly property var dimR: row.mdDim.trim() !== "" ? Md.render(row.mdDim, { c: chat.mdColors, px: ui.s(15), pending: row.pending })
                                                          : ({ blocks: [], plain: "", wide: false })
       readonly property var files: media.filter(p => !chat.isImage(p))
-      readonly property real maxW: (log.width - chat.gutter) * (mine ? 0.8 : 0.86)
+      readonly property real maxW: (log.width - chat.gutter) * (mine ? 0.8 : 0.94)
       width: log.width - chat.gutter
-      height: (who.visible ? who.height : 0) + (picRow.visible ? picRow.height + metrics.s(6) : 0)
-              + (bubble.visible ? bubble.height : 0) + (fileRow.visible ? fileRow.height + metrics.s(6) : 0)
+      height: (who.visible ? who.height : 0) + (picRow.visible ? picRow.height + ui.s(6) : 0)
+              + (bubble.visible ? bubble.height : 0) + (fileRow.visible ? fileRow.height + ui.s(6) : 0)
 
       // your pictures sit above your text; Q's below its text. Click any picture to enlarge it.
       Flow {
         id: picRow
         visible: row.pics.length > 0
-        y: row.mine ? (who.visible ? who.height : 0) : (bubble.visible ? bubble.y + bubble.height + metrics.s(6) : 0)
+        y: row.mine ? (who.visible ? who.height : 0) : (bubble.visible ? bubble.y + bubble.height + ui.s(6) : 0)
+        x: row.mine ? 0 : chat.qGutter
         anchors.right: row.mine ? parent.right : undefined
-        width: row.maxW
+        width: row.maxW - (row.mine ? 0 : chat.qGutter)
         layoutDirection: row.mine ? Qt.RightToLeft : Qt.LeftToRight
-        spacing: metrics.s(6)
+        spacing: ui.s(6)
         Repeater {
           model: row.pics
           ClippingRectangle {                      // rounded frame that clips the picture to its corners
             id: pic
             required property string modelData
-            height: row.mine ? metrics.s(120) : metrics.s(180)
+            height: row.mine ? ui.s(120) : ui.s(180)
             width: Math.max(height * 0.5, Math.min(picImg.implicitWidth * (height - 2) / Math.max(1, picImg.implicitHeight) + 2, row.maxW))
-            radius: metrics.s(12)
-            color: Theme.colors.panelDeep
+            radius: ui.rMd
+            color: ui.well
             border.width: 1
-            border.color: picHover.containsMouse ? chat.gold : chat.goldDim
+            border.color: picHover.containsMouse ? ui.accentLine : ui.hairline
             Image {
               id: picImg
               anchors.fill: parent
@@ -1218,10 +1294,10 @@ Item {
             }
             Rectangle {                            // enlarge hint
               visible: !row.mine
-              anchors.right: parent.right; anchors.bottom: parent.bottom; anchors.margins: metrics.s(8)
-              width: metrics.s(26); height: width; radius: metrics.s(8)
-              color: Qt.rgba(0, 0, 0, 0.55)
-              Text { anchors.centerIn: parent; text: "󰁌"; color: chat.ink; font.pixelSize: metrics.s(14); font.family: "monospace" }
+              anchors.right: parent.right; anchors.bottom: parent.bottom; anchors.margins: ui.s(8)
+              width: ui.s(26); height: width; radius: ui.rSm
+              color: Qt.rgba(0, 0, 0, 0.5)
+              Text { anchors.centerIn: parent; text: "󰁌"; color: ui.ink; font.pixelSize: ui.tSm; font.family: ui.icons }
             }
             MouseArea { id: picHover; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                         onClicked: chat.preview = pic.modelData }
@@ -1231,23 +1307,26 @@ Item {
       Flow {                       // non-image files from Q: chips that open in their default app
         id: fileRow
         visible: row.files.length > 0
-        y: (picRow.visible ? picRow.y + picRow.height : bubble.y + bubble.height) + metrics.s(6)
-        width: row.maxW
-        spacing: metrics.s(6)
+        y: (picRow.visible ? picRow.y + picRow.height : bubble.y + bubble.height) + ui.s(6)
+        x: row.mine ? 0 : chat.qGutter
+        width: row.maxW - (row.mine ? 0 : chat.qGutter)
+        spacing: ui.s(6)
         Repeater {
           model: row.files
           Rectangle {
             required property string modelData
-            width: fchip.implicitWidth + metrics.s(20); height: metrics.s(28)
-            radius: metrics.s(10)
-            color: fhover.containsMouse ? Qt.rgba(0.83, 0.69, 0.38, 0.14) : chat.glass
-            border.width: 1; border.color: fhover.containsMouse ? chat.gold : chat.goldDim
-            Text {
+            width: fchip.implicitWidth + ui.sp3 * 2; height: ui.s(30)
+            radius: ui.rSm
+            color: fhover.containsMouse ? ui.fillHover : ui.fill
+            Behavior on color { ColorAnimation { duration: ui.quick } }
+            Row {
               id: fchip
               anchors.centerIn: parent
-              text: (/\.pdf$/i.test(parent.modelData) ? "󰈦 " : "󰈔 ") + parent.modelData.replace(/^.*\//, "")
-              color: chat.ink
-              font.pixelSize: metrics.fontSmall; font.family: "monospace"
+              spacing: ui.sp2
+              Text { anchors.verticalCenter: parent.verticalCenter; text: /\.pdf$/i.test(parent.parent.modelData) ? "󰈦" : "󰈔"
+                     color: ui.accent; font.family: ui.icons; font.pixelSize: ui.icon }
+              Text { anchors.verticalCenter: parent.verticalCenter; text: parent.parent.modelData.replace(/^.*\//, "")
+                     color: ui.ink; font.family: ui.font; font.pixelSize: ui.tSm }
             }
             MouseArea { id: fhover; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                         onClicked: Quickshell.execDetached(["xdg-open", parent.modelData]) }
@@ -1260,82 +1339,85 @@ Item {
         visible: row.mine && row.speaker !== "" && row.speaker.toLowerCase() !== chat.owner
         anchors.right: parent.right
         text: row.speaker.charAt(0).toUpperCase() + row.speaker.slice(1)
-        color: chat.inkMute
-        font.pixelSize: metrics.fontTiny
-        font.family: "monospace"
+        color: ui.inkMute
+        font.pixelSize: ui.tXs
+        font.family: ui.font
+        bottomPadding: ui.sp1
       }
       TextMetrics { id: tm; font: body.font; text: row.shown + (row.pending ? " ▍" : "") }
       HoverHandler { id: rowHover }
       Rectangle {                  // your messages: pencil on hover, sends the text back to the box for editing
         visible: row.mine && row.text !== "" && (rowHover.hovered || editHover.containsMouse)
-        anchors.right: bubble.left; anchors.rightMargin: metrics.s(6)
+        anchors.right: bubble.left; anchors.rightMargin: ui.s(6)
         anchors.verticalCenter: bubble.verticalCenter
-        width: metrics.s(24); height: width; radius: width / 2
-        color: editHover.containsMouse ? Qt.rgba(0.83, 0.69, 0.38, 0.18) : "transparent"
-        Text { anchors.centerIn: parent; text: "󰏫"; color: chat.gold; font.pixelSize: metrics.fontSmall; font.family: "monospace" }
+        width: ui.s(26); height: width; radius: ui.rSm
+        color: editHover.containsMouse ? ui.fillHover : "transparent"
+        Text { anchors.centerIn: parent; text: "󰏫"; color: editHover.containsMouse ? ui.accent : ui.inkMute; font.pixelSize: ui.tSm; font.family: ui.icons }
         MouseArea { id: editHover; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                     onClicked: chat.editMessage(row.text) }
       }
-      // Q: dark glass with a gold accent bar on the left; you: crimson; errors: red-tinted glass
+      // Q: no bubble, an accent "Q" in the left gutter and the text beside it; you: a filled bubble in the wallpaper's
+      // second tone; errors: a red "!" and red text; the agents' progress box: a soft card in the muted tone
       Rectangle {
         id: bubble
         visible: row.shown !== ""
-        readonly property real padL: row.mine ? metrics.s(15) : metrics.s(18)
-        readonly property real padR: row.mine ? metrics.s(15) : metrics.s(16)
-        y: (who.visible ? who.height : 0) + (row.mine && picRow.visible ? picRow.height + metrics.s(6) : 0)
+        readonly property real glyphX: row.blip ? ui.sp3 : 0
+        readonly property real padL: row.mine ? ui.s(14) : glyphX + chat.qGutter
+        readonly property real padR: row.mine ? ui.s(14) : row.blip ? ui.sp3 : 0
+        readonly property real padV: row.mine || row.blip ? ui.s(9) : ui.s(1)
+        y: (who.visible ? who.height : 0) + (row.mine && picRow.visible ? picRow.height + ui.s(6) : 0)
         anchors.right: row.mine ? parent.right : undefined
         anchors.left: row.mine ? undefined : parent.left
-        readonly property real headH: row.head !== "" ? headText.implicitHeight + metrics.s(5) : 0
-        width: (row.md && (row.mainR.wide || row.dimR.wide)) ? row.maxW : Math.min(Math.max(tm.advanceWidth, row.head !== "" ? htm.advanceWidth : 0) + padL + padR + metrics.s(2), row.maxW)
-        height: (row.md ? mdCol.implicitHeight : body.implicitHeight) + metrics.s(22) + headH
-        radius: metrics.s(14)
-        color: row.role === "error" ? Qt.rgba(0.55, 0.08, 0.16, 0.35) : row.mine ? "transparent"
-             : row.blip ? Qt.rgba(0.42, 0.42, 0.48, 0.10) : chat.glass
-        border.width: row.mine ? 0 : 1
-        border.color: row.role === "error" ? "#ff7a8e" : row.blip ? Qt.rgba(0.62, 0.62, 0.68, 0.22) : Theme.colors.border
-        Rectangle {
-          visible: row.mine
-          anchors.fill: parent
-          radius: parent.radius
-          color: Theme.colors.inset
-          border.width: 0
-        }
-        Rectangle {
+        readonly property real headH: row.head !== "" ? headText.implicitHeight + ui.s(4) : 0
+        width: (row.md && (row.mainR.wide || row.dimR.wide)) ? row.maxW : Math.min(Math.max(tm.advanceWidth, row.head !== "" ? htm.advanceWidth : 0) + padL + padR + ui.s(2), row.maxW)
+        height: (row.md ? mdCol.implicitHeight : body.implicitHeight) + 2 * padV + headH
+        radius: ui.rMd
+        color: row.mine ? ui.bubble : row.blip ? ui.fill : "transparent"
+        opacity: row.mine && row.pending ? 0.75 : 1
+        border.width: 0
+        Text {                     // the gutter glyph, on the first line
           visible: !row.mine
-          x: 0; y: metrics.s(10)
-          width: metrics.s(3); height: parent.height - metrics.s(20)
-          radius: width / 2
-          color: row.role === "error" ? "#ff7a8e" : row.blip ? "#6f6c78" : chat.gold
+          x: bubble.glyphX
+          y: bubble.padV + bubble.headH
+          text: row.role === "error" ? "!" : row.blip ? "󰚩" : "Q"
+          color: row.role === "error" ? ui.error : row.blip ? ui.inkMute : ui.accent
+          font.family: row.blip ? ui.icons : ui.font
+          font.pixelSize: ui.tMd
+          font.weight: Font.Bold
         }
         TextMetrics { id: htm; font: headText.font; text: headText.text }
         Text {                     // agent header: which agent this reply is about
           id: headText
           visible: row.head !== ""
           x: bubble.padL
-          y: metrics.s(10)
+          y: bubble.padV
           width: parent.width - bubble.padL - bubble.padR
-          text: (/^agents?\b/i.test(row.head) ? "󰚩 " : "") + row.head
+          text: row.head
           textFormat: Text.PlainText
           elide: Text.ElideRight
-          color: row.blip ? "#86838f" : chat.gold
-          font.pixelSize: metrics.fontTiny
-          font.family: "monospace"
-          font.bold: true
+          color: row.blip ? ui.inkMute : ui.accent
+          font.pixelSize: ui.tXs
+          font.family: ui.font
+          font.weight: Font.DemiBold
         }
         Column {
           id: mdCol
           visible: row.md
           x: bubble.padL
-          y: metrics.s(11) + bubble.headH
+          y: bubble.padV + bubble.headH
           width: parent.width - bubble.padL - bubble.padR
-          spacing: row.dimR.blocks.length > 0 ? metrics.s(10) : metrics.s(4)   // the gap under the spoken heading
+          spacing: row.dimR.blocks.length > 0 ? ui.sp2 + ui.s(2) : ui.sp1   // the gap under the spoken heading
           QMdView {
             visible: row.mainR.blocks.length > 0 || (row.pending && row.mdDim.trim() === "")
             width: parent.width
             blocks: row.mainR.blocks
             pending: row.pending && row.mdDim.trim() === ""
             textColor: chat.ink
-            fontPx: metrics.s(15)
+            fontPx: ui.tMd
+            fontFamily: ui.font
+            cardColor: ui.well
+            cardBorder: ui.hairline
+            cardHead: ui.alpha(ui.ink, 0.06)
           }
           QMdView {
             visible: row.dimR.blocks.length > 0
@@ -1343,25 +1425,29 @@ Item {
             blocks: row.dimR.blocks
             pending: row.pending
             textColor: chat.inkDim
-            fontPx: metrics.s(15)
+            fontPx: ui.tMd
+            fontFamily: ui.font
+            cardColor: ui.well
+            cardBorder: ui.hairline
+            cardHead: ui.alpha(ui.ink, 0.06)
           }
         }
         TextEdit {
           id: body
           visible: !row.md
           x: bubble.padL
-          y: metrics.s(11) + bubble.headH
+          y: bubble.padV + bubble.headH
           width: parent.width - bubble.padL - bubble.padR
           text: row.md ? "" : row.richText()
           readOnly: true
           selectByMouse: true
           wrapMode: TextEdit.Wrap
           textFormat: TextEdit.RichText
-          color: row.role === "error" ? "#ffb3c0" : row.mine ? Theme.colors.textPrimary : row.blip ? "#8d8a96" : chat.ink
-          selectionColor: chat.crimsonHi
+          color: row.role === "error" ? ui.error : row.mine ? "#ffffff" : row.blip ? ui.inkDim : ui.ink
+          selectionColor: row.mine ? Qt.rgba(1, 1, 1, 0.28) : chat.crimsonHi
           selectedTextColor: "#ffffff"
-          font.pixelSize: metrics.s(15)
-          font.family: "monospace"
+          font.pixelSize: ui.tMd
+          font.family: ui.font
         }
       }
     }
@@ -1373,13 +1459,13 @@ Item {
       Repeater { model: blipModel; delegate: log.delegate }
     }
 
-    Text {
+    Row {
       anchors.centerIn: parent
       visible: messages.count === 0 && blipModel.count === 0
-      text: "Type below, or press 󰍬 (or SUPER+T) to talk."
-      color: chat.inkMute
-      font.pixelSize: metrics.fontNormal
-      font.family: "monospace"
+      spacing: ui.sp1
+      Text { text: "Type below, or press"; color: ui.inkMute; font.pixelSize: ui.tSm; font.family: ui.font; anchors.verticalCenter: parent.verticalCenter }
+      Text { text: "󰍬"; color: ui.inkMute; font.pixelSize: ui.tSm; font.family: ui.icons; anchors.verticalCenter: parent.verticalCenter }
+      Text { text: "(or SUPER+T) to talk."; color: ui.inkMute; font.pixelSize: ui.tSm; font.family: ui.font; anchors.verticalCenter: parent.verticalCenter }
     }
   }
 
@@ -1389,22 +1475,22 @@ Item {
     visible: log.contentHeight > log.height + 1
     x: log.x + log.width - width
     y: log.y
-    width: metrics.s(5)
+    width: ui.s(4)
     height: log.height
-    Rectangle { anchors.fill: parent; radius: width / 2; color: Qt.rgba(1, 1, 1, 0.05) }
+    Rectangle { anchors.fill: parent; radius: width / 2; color: Qt.rgba(1, 1, 1, 0.04) }
     Rectangle {
       id: handle
       width: parent.width
       radius: width / 2
-      height: Math.max(metrics.s(28), log.visibleArea.heightRatio * scrollTrack.height)
+      height: Math.max(ui.s(28), log.visibleArea.heightRatio * scrollTrack.height)
       y: Math.min(scrollTrack.height - height, Math.max(0, log.visibleArea.yPosition * scrollTrack.height))
-      color: dragArea.pressed || dragArea.containsMouse ? chat.gold : chat.goldDim
-      opacity: 0.8
+      color: dragArea.pressed || dragArea.containsMouse ? ui.alpha(ui.ink, 0.40) : ui.alpha(ui.ink, 0.18)
+      Behavior on color { ColorAnimation { duration: ui.quick } }
     }
     MouseArea {
       id: dragArea
       anchors.fill: parent
-      anchors.leftMargin: -metrics.s(6)                     // easier to grab
+      anchors.leftMargin: -ui.s(6)                     // easier to grab
       hoverEnabled: true
       cursorShape: Qt.PointingHandCursor
       property real grab: 0
@@ -1426,14 +1512,14 @@ Item {
   // jump back to the latest message when scrolled up
   Rectangle {
     visible: scrollTrack.visible && !log.atYEnd
-    width: metrics.s(32); height: width; radius: width / 2
-    x: log.x + log.width - chat.gutter - width - metrics.spacingSmall
-    y: log.y + log.height - height - metrics.spacingSmall
-    color: Theme.colors.panelDeep
+    width: ui.s(32); height: width; radius: width / 2
+    x: log.x + log.width - chat.gutter - width - qm.spacingSmall
+    y: log.y + log.height - height - qm.spacingSmall
+    color: jumpHover.containsMouse ? Qt.rgba(0.16, 0.16, 0.21, 0.96) : Qt.rgba(0.11, 0.11, 0.15, 0.92)
     border.width: 1
-    border.color: chat.goldDim
-    Text { anchors.centerIn: parent; text: "󰁅"; color: chat.gold; font.pixelSize: metrics.fontNormal; font.family: "monospace" }
-    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: chat.scrollDown(true) }
+    border.color: ui.hairline
+    Text { anchors.centerIn: parent; text: "󰁅"; color: jumpHover.containsMouse ? ui.ink : ui.inkDim; font.pixelSize: ui.icon; font.family: ui.icons }
+    MouseArea { id: jumpHover; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: chat.scrollDown(true) }
   }
 
   // the agent picked in the header: its card (task, live progress, result, cancel) sits under the header and
@@ -1444,8 +1530,8 @@ Item {
     visible: chat.openAgentData !== null
     x: chat.pad
     width: parent.width - chat.pad * 2
-    y: divider.y + metrics.s(6)
-    spacing: metrics.s(8)
+    y: divider.y + ui.s(6)
+    spacing: ui.s(8)
 
     Flickable {
       width: parent.width
@@ -1456,7 +1542,7 @@ Item {
       Column {
         id: agentList
         width: parent.width
-        spacing: metrics.s(6)
+        spacing: ui.s(6)
         Repeater {
           model: chat.openAgentData ? [chat.openAgentData] : []
           Rectangle {
@@ -1464,75 +1550,76 @@ Item {
             required property var modelData
             readonly property bool open: true
             readonly property bool live: modelData.status === "running"
-            readonly property color tint: modelData.status === "running" ? chat.violet
-                                          : modelData.status === "queued" ? chat.gold
-                                          : modelData.status === "done" ? "#8fd19e" : "#ff7a8e"
+            readonly property color tint: chat.agentTint(modelData)
             readonly property int run: modelData.run || 1
             readonly property var earlier: modelData.runs || []
             width: agentList.width
-            height: arowCol.implicitHeight + metrics.s(16)
-            radius: metrics.s(10)
-            color: arow.open ? Theme.colors.inset : Theme.colors.panelDeep
+            height: arowCol.implicitHeight + ui.sp3 * 2
+            radius: ui.rMd
+            color: ui.fill
             border.width: 1
-            border.color: arow.live ? Qt.rgba(0.77, 0.55, 1, 0.45) : arow.open ? chat.goldDim : Theme.colors.border
+            border.color: ui.hairline
             Column {
               id: arowCol
-              x: metrics.s(12); y: metrics.s(8)
-              width: parent.width - metrics.s(24)
-              spacing: metrics.s(5)
+              x: ui.sp4; y: ui.sp3
+              width: parent.width - ui.sp4 * 2
+              spacing: ui.sp2
               Item {
                 width: parent.width
-                height: metrics.s(20)
+                height: ui.s(22)
                 Text {
                   id: aicon
-                  width: metrics.s(16)
+                  width: ui.s(18)
                   anchors.verticalCenter: parent.verticalCenter
-                  text: arow.modelData.status === "running" ? "󰑮" : arow.modelData.status === "queued" ? "󰔟"
-                        : arow.modelData.status === "done" ? "󰄬" : "󰅖"
+                  visible: !arow.live
+                  text: arow.modelData.status === "queued" ? "󰔟" : arow.modelData.status === "done" ? "󰄬" : "󰅖"
                   color: arow.tint
-                  font.pixelSize: metrics.fontNormal
-                  font.family: "monospace"
-                  SequentialAnimation on opacity {
-                    running: arow.modelData.status === "running" && chat.isOpen
-                    loops: Animation.Infinite
-                    NumberAnimation { to: 0.35; duration: 700 }
-                    NumberAnimation { to: 1.0; duration: 700 }
-                  }
+                  font.pixelSize: ui.icon
+                  font.family: ui.icons
+                }
+                QBusyRing {                // running: the panel's one busy ring, dimmed when it hasn't done anything for a minute
+                  x: (aicon.width - width) / 2
+                  anchors.verticalCenter: parent.verticalCenter
+                  width: ui.s(14); height: width
+                  stroke: Math.max(1.5, ui.s(2))
+                  running: arow.live
+                  opacity: chat.now - (arow.modelData.lastEventAt || chat.now) < 60000 ? 1 : 0.45
+                  color: ui.accent
+                  animate: chat.isOpen
                 }
                 Text {
                   id: alabel
-                  x: aicon.width + metrics.spacingSmall
+                  x: aicon.width + qm.spacingSmall
                   anchors.verticalCenter: parent.verticalCenter
-                  width: Math.min(implicitWidth, parent.width - x - awhen.width - (akill.visible ? akill.width + metrics.spacingSmall : 0) - abadges.width - metrics.spacingNormal * 2)
+                  width: Math.min(implicitWidth, parent.width - x - awhen.width - (akill.visible ? akill.width + qm.spacingSmall : 0) - abadges.width - qm.spacingNormal * 2)
                   elide: Text.ElideRight
                   text: arow.modelData.label
-                  color: chat.ink
-                  font.pixelSize: metrics.s(13)
-                  font.family: "monospace"
+                  color: ui.ink
+                  font.pixelSize: ui.tSm
+                  font.weight: Font.DemiBold
+                  font.family: ui.font
                 }
                 Row {                      // resumed agents: which run this is, and follow-ups waiting behind it
                   id: abadges
-                  x: alabel.x + alabel.width + metrics.spacingSmall
+                  x: alabel.x + alabel.width + qm.spacingSmall
                   anchors.verticalCenter: parent.verticalCenter
-                  spacing: metrics.s(4)
+                  spacing: ui.s(4)
                   Repeater {
                     model: [arow.run > 1 ? "↻ run " + arow.run : "",
                             arow.modelData.pending ? "+" + arow.modelData.pending + " queued" : ""].filter(x => x)
                     Rectangle {
                       required property string modelData
-                      width: abadge.implicitWidth + metrics.s(10)
-                      height: abadge.implicitHeight + metrics.s(2)
-                      radius: height / 2
-                      color: "transparent"
-                      border.width: 1
-                      border.color: modelData.startsWith("+") ? chat.gold : arow.tint
+                      width: abadge.implicitWidth + ui.sp2 * 2
+                      height: abadge.implicitHeight + ui.s(4)
+                      radius: ui.rSm
+                      color: ui.fillHover
                       Text {
                         id: abadge
                         anchors.centerIn: parent
                         text: parent.modelData
-                        color: parent.border.color
-                        font.pixelSize: metrics.fontTiny
-                        font.family: "monospace"
+                        color: parent.modelData.startsWith("+") ? ui.attention : ui.inkDim
+                        font.pixelSize: ui.tXs
+                        font.family: ui.font
                       }
                     }
                   }
@@ -1549,17 +1636,19 @@ Item {
                   visible: live
                   anchors.right: parent.right
                   anchors.verticalCenter: parent.verticalCenter
-                  width: armed ? akillText.implicitWidth + metrics.s(14) : metrics.s(22)
-                  height: metrics.s(22)
-                  radius: height / 2
-                  color: armed ? chat.crimsonHi : killHover.containsMouse ? Qt.rgba(0.72, 0.19, 0.29, 0.75) : Qt.rgba(0.56, 0.12, 0.2, 0.5)
+                  width: armed ? akillText.implicitWidth + ui.sp3 * 2 : ui.s(24)
+                  height: ui.s(24)
+                  radius: ui.rSm
+                  color: armed ? ui.error : killHover.containsMouse ? ui.errorFill : "transparent"
+                  Behavior on color { ColorAnimation { duration: ui.quick } }
                   Text {
                     id: akillText
                     anchors.centerIn: parent
-                    text: akill.armed ? "cancel?" : "󰅖"
-                    color: akill.armed ? "#ffffff" : "#ff9fb2"
-                    font.pixelSize: akill.armed ? metrics.fontTiny : metrics.fontSmall
-                    font.family: "monospace"
+                    text: akill.armed ? "Cancel?" : "󰅖"
+                    color: akill.armed ? ui.accentInk : killHover.containsMouse ? ui.error : ui.inkMute
+                    font.pixelSize: akill.armed ? ui.tXs : ui.icon
+                    font.weight: akill.armed ? Font.DemiBold : Font.Normal
+                    font.family: akill.armed ? ui.font : ui.icons
                   }
                   MouseArea {
                     id: killHover
@@ -1571,58 +1660,37 @@ Item {
                 Text {
                   id: awhen
                   anchors.right: akill.visible ? akill.left : parent.right
-                  anchors.rightMargin: akill.visible ? metrics.spacingSmall : 0
+                  anchors.rightMargin: akill.visible ? qm.spacingSmall : 0
                   anchors.verticalCenter: parent.verticalCenter
                   readonly property string err: chat.agentActive(arow.modelData) ? (chat.cancelErr[arow.modelData.id] || "") : ""
                   text: err ? "cancel failed: " + err
                         : chat.cancelling[arow.modelData.id] && chat.agentActive(arow.modelData) ? "cancelling…"
                         : chat.agentWhen(arow.modelData)
-                  color: err ? chat.crimsonHi : chat.inkMute
+                  color: err ? ui.error : ui.inkMute
                   elide: Text.ElideRight
-                  width: Math.min(implicitWidth, metrics.s(260))
-                  font.pixelSize: metrics.fontTiny
-                  font.family: "monospace"
+                  width: Math.min(implicitWidth, ui.s(260))
+                  font.pixelSize: ui.tXs
+                  font.family: ui.font
+                  font.features: { "tnum": 1 }
                 }
               }
-              Column {                     // live progress: activity bar, then the latest note and step count
+              Column {                     // live progress: the latest note and the step count (the ring above shows it works)
                 visible: arow.live
-                x: aicon.width + metrics.spacingSmall
+                x: aicon.width + qm.spacingSmall
                 width: parent.width - x
-                spacing: metrics.s(4)
-                Rectangle {
-                  id: abar
-                  width: parent.width; height: metrics.s(4)
-                  radius: height / 2
-                  color: Qt.rgba(1, 1, 1, 0.07)
-                  clip: true
-                  // no agent reports a total, so this shows activity, not a percentage: a sweep while it
-                  // works, dimmed when it hasn't done anything for a minute
-                  readonly property bool fresh: chat.now - (arow.modelData.lastEventAt || chat.now) < 60000
-                  Rectangle {
-                    id: asweep
-                    width: parent.width * 0.3; height: parent.height
-                    radius: height / 2
-                    opacity: abar.fresh ? 1 : 0.35
-                    color: chat.violet   // flat sweep
-                    NumberAnimation on x {
-                      running: arow.live && chat.isOpen
-                      from: -asweep.width; to: abar.width
-                      duration: 1600; loops: Animation.Infinite
-                    }
-                  }
-                }
+                spacing: ui.s(4)
                 Item {
                   width: parent.width
                   height: asteps.implicitHeight
                   Text {
                     visible: !arow.open
                     anchors.left: parent.left
-                    anchors.right: asteps.left; anchors.rightMargin: metrics.spacingNormal
+                    anchors.right: asteps.left; anchors.rightMargin: qm.spacingNormal
                     elide: Text.ElideRight
                     text: chat.agentLatest(arow.modelData)
-                    color: chat.inkDim
-                    font.pixelSize: metrics.fontTiny
-                    font.family: "monospace"
+                    color: ui.inkDim
+                    font.pixelSize: ui.tXs
+                    font.family: ui.font
                   }
                   Text {
                     id: asteps
@@ -1632,9 +1700,9 @@ Item {
                     text: (arow.modelData.tools || 0) + " steps"
                           + (arow.modelData.lastTool ? " · " + arow.modelData.lastTool : "")
                           + (arow.modelData.lastEventAt ? " · " + chat.fmtDur(chat.now - arow.modelData.lastEventAt) + " ago" : "")
-                    color: chat.inkMute
-                    font.pixelSize: metrics.s(10)
-                    font.family: "monospace"
+                    color: ui.inkMute
+                    font.pixelSize: ui.tXs
+                    font.family: ui.font
                   }
                 }
               }
@@ -1644,10 +1712,10 @@ Item {
                 text: "Task: " + arow.modelData.task
                 readOnly: true; selectByMouse: true
                 wrapMode: TextEdit.Wrap
-                color: chat.inkMute
+                color: ui.inkMute
                 selectionColor: chat.crimsonHi
-                font.pixelSize: metrics.fontTiny
-                font.family: "monospace"
+                font.pixelSize: ui.tXs
+                font.family: ui.font
               }
               TextEdit {                   // what this run was asked (a resumed agent's follow-up message)
                 visible: arow.open && !!arow.modelData.followup
@@ -1655,10 +1723,10 @@ Item {
                 text: "Follow-up (run " + arow.run + "): " + (arow.modelData.followup || "")
                 readOnly: true; selectByMouse: true
                 wrapMode: TextEdit.Wrap
-                color: chat.inkMute
+                color: ui.inkMute
                 selectionColor: chat.crimsonHi
-                font.pixelSize: metrics.fontTiny
-                font.family: "monospace"
+                font.pixelSize: ui.tXs
+                font.family: ui.font
               }
               TextEdit {
                 visible: arow.open
@@ -1669,17 +1737,17 @@ Item {
                       : "(no result text)"
                 readOnly: true; selectByMouse: true
                 wrapMode: TextEdit.Wrap
-                color: chat.inkDim
+                color: ui.inkDim
                 selectionColor: chat.crimsonHi
-                font.pixelSize: metrics.fontSmall
-                font.family: "monospace"
+                font.pixelSize: ui.tSm
+                font.family: ui.font
               }
               Text {                       // earlier runs of a resumed agent, collapsed so they don't read as the current one
                 visible: arow.open && arow.earlier.length > 0
                 text: (chat.openRuns === arow.modelData.id ? "󰅀 " : "󰅂 ") + "Earlier runs (" + arow.earlier.length + ")"
-                color: chat.inkMute
-                font.pixelSize: metrics.fontTiny
-                font.family: "monospace"
+                color: ui.inkMute
+                font.pixelSize: ui.tXs
+                font.family: ui.font
                 MouseArea {
                   anchors.fill: parent
                   cursorShape: Qt.PointingHandCursor
@@ -1691,7 +1759,7 @@ Item {
                 TextEdit {
                   required property var modelData
                   width: arowCol.width
-                  leftPadding: metrics.s(10)
+                  leftPadding: ui.s(10)
                   text: "Run " + modelData.run + " · " + modelData.status
                         + (modelData.endedAt && modelData.startedAt ? " · took " + chat.fmtDur(modelData.endedAt - modelData.startedAt) : "")
                         + (modelData.endedAt ? " · " + chat.fmtDur(chat.now - modelData.endedAt) + " ago" : "")
@@ -1699,10 +1767,10 @@ Item {
                         + "\n" + (modelData.result || "(no result text)")
                   readOnly: true; selectByMouse: true
                   wrapMode: TextEdit.Wrap
-                  color: chat.inkMute
+                  color: ui.inkMute
                   selectionColor: chat.crimsonHi
-                  font.pixelSize: metrics.fontTiny
-                  font.family: "monospace"
+                  font.pixelSize: ui.tXs
+                  font.family: ui.font
                 }
               }
             }
@@ -1717,52 +1785,52 @@ Item {
     id: attachRow
     visible: chat.attachments.length > 0
     x: chat.pad
-    y: inputBar.y - height - metrics.s(10)
-    spacing: metrics.spacingSmall
+    y: inputBar.y - height - ui.sp2
+    spacing: ui.sp2
     Repeater {
       model: chat.attachments
       Rectangle {
         required property string modelData
         required property int index
-        width: metrics.s(64); height: metrics.s(64)
-        radius: metrics.s(10)
-        color: chat.glass
+        width: ui.s(64); height: ui.s(64)
+        radius: ui.rMd
+        color: ui.fill
         border.width: 1
-        border.color: chat.goldDim
+        border.color: ui.hairline
         clip: true
         Image {
           visible: chat.isImage(parent.modelData)
-          anchors.fill: parent; anchors.margins: metrics.s(3)
+          anchors.fill: parent; anchors.margins: ui.s(3)
           source: visible ? "file://" + parent.modelData : ""
           fillMode: Image.PreserveAspectCrop
-          sourceSize.height: metrics.s(128)
+          sourceSize.height: ui.s(128)
           asynchronous: true
         }
         Column {                                   // any other file: icon and name
           visible: !chat.isImage(parent.modelData)
           anchors.centerIn: parent
-          width: parent.width - metrics.s(6)
-          spacing: metrics.s(2)
+          width: parent.width - ui.s(6)
+          spacing: ui.s(2)
           Text {
             anchors.horizontalCenter: parent.horizontalCenter
             text: /\.pdf$/i.test(parent.parent.modelData) ? "󰈦" : "󰈔"
-            color: chat.gold
-            font.pixelSize: metrics.fontLarge; font.family: "monospace"
+            color: ui.accent
+            font.pixelSize: ui.s(20); font.family: ui.icons
           }
           Text {
             width: parent.width
             horizontalAlignment: Text.AlignHCenter
             text: parent.parent.modelData.replace(/^.*\//, "")
             elide: Text.ElideMiddle
-            color: chat.inkDim
-            font.pixelSize: metrics.fontTiny; font.family: "monospace"
+            color: ui.inkDim
+            font.pixelSize: ui.tXs; font.family: ui.font
           }
         }
         Rectangle {
-          anchors.right: parent.right; anchors.top: parent.top; anchors.margins: metrics.s(2)
-          width: metrics.s(18); height: width; radius: width / 2
-          color: Theme.colors.panelDeep
-          Text { anchors.centerIn: parent; text: "󰅖"; color: "#ff9fb2"; font.pixelSize: metrics.fontTiny; font.family: "monospace" }
+          anchors.right: parent.right; anchors.top: parent.top; anchors.margins: ui.s(2)
+          width: ui.s(18); height: width; radius: width / 2
+          color: Qt.rgba(0.05, 0.05, 0.08, 0.85)
+          Text { anchors.centerIn: parent; text: "󰅖"; color: ui.ink; font.pixelSize: ui.tXs; font.family: ui.icons }
           MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: chat.unattach(parent.parent.index) }
         }
       }
@@ -1774,16 +1842,16 @@ Item {
     id: filePicker
     objectName: "filePicker"
     x: chat.pad
-    y: divider.y + metrics.s(12)
+    y: divider.y + ui.s(12)
     width: parent.width - chat.pad * 2
-    height: chat.dockTop - y - metrics.s(12)
+    height: chat.dockTop - y - ui.s(12)
     z: 10
-    radius: metrics.s(16)
-    color: Theme.colors.panelDeep
-    border.color: chat.goldDim
-    insetColor: Qt.rgba(1, 1, 1, 0.06)
-    accentColor: chat.gold
-    onAccentColor: "#1a1030"
+    radius: ui.rMd
+    color: Qt.rgba(0.07, 0.07, 0.10, 0.97)
+    border.color: ui.hairline
+    insetColor: ui.fill
+    accentColor: ui.accent
+    onAccentColor: ui.accentInk
     textColor: chat.ink
     subTextColor: chat.inkDim
     mutedColor: chat.inkMute
@@ -1791,41 +1859,61 @@ Item {
     onClosed: input.forceActiveFocus()
   }
 
-  // input: gold-bordered box with the paperclip, mic and send/stop buttons inside it
+  // input (2026-12-19): one rounded well with the paperclip on the left, the text, then the mic and the square
+  // send/stop button in the accent on the right; hairline separators between, a hairline edge that takes the
+  // accent while typing
   Rectangle {
     id: inputBar
     x: chat.pad
     width: parent.width - chat.pad * 2
     // grows with the typed text (Beck, 2026-11-24): long messages wrap into a paragraph instead of one scrolling line
-    height: Math.max(metrics.s(54), input.height + metrics.s(30))
+    height: Math.max(ui.s(52), input.height + ui.s(28))
     y: parent.height - height - chat.pad
-    radius: metrics.s(16)
-    color: Theme.colors.panelDeep
+    radius: ui.rMd
+    color: ui.well
     border.width: 1
-    border.color: input.activeFocus ? chat.gold : chat.goldDim
-    Behavior on border.color { ColorAnimation { duration: 200 } }
+    border.color: input.activeFocus ? ui.accentLine : ui.hairline
+    Behavior on border.color { ColorAnimation { duration: ui.std } }
+
+
+    QInputButton {
+      id: clipBtn
+      x: ui.s(8)
+      glyph: "󰏢"
+      tint: filePicker.visible ? ui.accent : ui.inkDim
+      lit: filePicker.visible
+      onClicked: filePicker.visible ? filePicker.close() : filePicker.open()
+    }
+    Rectangle {
+      anchors.bottom: parent.bottom
+      anchors.bottomMargin: ui.s(8) + ui.s(10)
+      width: 1; height: ui.s(16)
+      color: ui.hairline
+      id: clipRule
+      x: clipBtn.x + clipBtn.width + ui.s(6)
+    }
 
     Text {
-      x: metrics.s(18)
+      x: input.x
       anchors.verticalCenter: parent.verticalCenter
-      text: chat.busy && chat.mode === "text" ? "Q is answering…" : "Speak, mortal…"
-      color: chat.inkMute
-      font.pixelSize: metrics.s(15)
-      font.family: "monospace"
+      text: chat.busy && chat.mode === "text" ? "Q is answering…" : "Message Q"
+      color: ui.inkMute
+      font.pixelSize: ui.tMd
+      font.family: ui.font
       visible: !input.text
     }
     TextInput {
       id: input
-      x: metrics.s(18)
-      width: buttons.x - x - metrics.s(10)
-      height: Math.min(contentHeight, metrics.s(190))   // about nine lines, then it scrolls inside the box
+      x: clipRule.x + ui.sp3
+      width: buttons.x - x - ui.sp2
+      height: Math.min(contentHeight, ui.s(190))   // about nine lines, then it scrolls inside the box
       anchors.verticalCenter: parent.verticalCenter
       wrapMode: TextInput.WrapAtWordBoundaryOrAnywhere
-      color: chat.ink
+      color: ui.ink
       selectionColor: chat.crimsonHi
       selectedTextColor: "#ffffff"
-      font.pixelSize: metrics.s(15)
-      font.family: "monospace"
+      font.pixelSize: ui.tMd
+      font.family: ui.font
       clip: true
       focus: true
       Keys.onPressed: event => {
@@ -1859,62 +1947,30 @@ Item {
     Row {
       id: buttons
       anchors.right: parent.right
-      anchors.rightMargin: metrics.s(8)
+      anchors.rightMargin: ui.s(8)
       anchors.bottom: parent.bottom                     // stays on the last line as the box grows
-      anchors.bottomMargin: metrics.s(8)
-      spacing: metrics.s(6)
+      height: parent.height
+      spacing: ui.s(6)
 
-      Rectangle {
-        id: clipBtn
-        width: metrics.s(38); height: width
-        radius: metrics.s(11)
-        color: filePicker.visible ? chat.gold : clipHover.containsMouse ? Qt.rgba(1, 1, 1, 0.1) : Qt.rgba(1, 1, 1, 0.05)
-        Text {
-          anchors.centerIn: parent
-          text: "󰏢"
-          color: filePicker.visible ? "#1a1030" : chat.gold
-          font.pixelSize: metrics.s(17)
-          font.family: "monospace"
-        }
-        MouseArea {
-          id: clipHover
-          anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-          onClicked: filePicker.visible ? filePicker.close() : filePicker.open()
-        }
-      }
-
-      Rectangle {
+      QInputButton {
         id: micBtn
-        width: metrics.s(38); height: width
-        radius: metrics.s(11)
-        color: chat.mode === "voice" ? chat.statusColor : micHover.containsMouse ? Qt.rgba(1, 1, 1, 0.1) : Qt.rgba(1, 1, 1, 0.05)
+        glyph: "󰍬"
+        tint: ui.accent
+        lit: chat.mode === "voice"
         opacity: chat.busy && chat.mode === "text" ? 0.4 : 1
-        Text {
-          anchors.centerIn: parent
-          text: "󰍬"
-          color: chat.mode === "voice" ? "#1a1030" : chat.gold
-          font.pixelSize: metrics.s(17)
-          font.family: "monospace"
-        }
-        MouseArea { id: micHover; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: chat.micPressed() }
+        onClicked: chat.micPressed()
       }
-
       Rectangle {
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: ui.s(8) + ui.s(10)
+        width: 1; height: ui.s(16)
+        color: ui.hairline
+      }
+      QInputButton {
         id: actBtn
-        width: metrics.s(38); height: width
-        radius: metrics.s(11)
-        color: actHover.containsMouse ? chat.crimsonHi : chat.crimson
-        border.width: 1
-        border.color: chat.crimsonHi
-        Text {
-          anchors.centerIn: parent
-          text: chat.busy ? "󰓛" : "󰒊"
-          color: "#ffe8ee"
-          font.pixelSize: metrics.s(17)
-          font.family: "monospace"
-        }
-        MouseArea { id: actHover; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                    onClicked: chat.busy ? chat.stop() : chat.send() }
+        glyph: chat.busy ? "󰓛" : "󰒊"
+        filled: true
+        onClicked: chat.busy ? chat.stop() : chat.send()
       }
     }
   }
@@ -1925,9 +1981,9 @@ Item {
     anchors.fill: parent
     z: 50
     radius: chat.radius
-    color: Theme.colors.panelDeep
+    color: Qt.rgba(0.04, 0.04, 0.06, 0.94)
     border.width: 1
-    border.color: chat.goldDim
+    border.color: ui.hairline
     MouseArea { anchors.fill: parent; onClicked: chat.preview = "" }
     Image {
       anchors.fill: parent
@@ -1939,17 +1995,17 @@ Item {
     }
     Row {
       anchors.right: parent.right; anchors.top: parent.top; anchors.margins: chat.pad
-      spacing: metrics.spacingSmall
+      spacing: qm.spacingSmall
       Repeater {
         model: [["󰏌", "open"], ["󰅖", "close"]]
         Rectangle {
           required property var modelData
-          width: metrics.s(34); height: width; radius: metrics.s(10)
-          color: Qt.rgba(1, 1, 1, 0.07)
-          border.width: 1; border.color: chat.goldDim
-          Text { anchors.centerIn: parent; text: parent.modelData[0]; font.pixelSize: metrics.fontLarge; font.family: "monospace"
-                 color: parent.modelData[1] === "close" ? "#ff9fb2" : chat.gold }
-          MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+          width: ui.s(36); height: width; radius: ui.rSm
+          color: pvHover.containsMouse ? ui.fillHover : ui.fill
+          Behavior on color { ColorAnimation { duration: ui.quick } }
+          Text { anchors.centerIn: parent; text: parent.modelData[0]; font.pixelSize: ui.icon + ui.s(2); font.family: ui.icons
+                 color: pvHover.containsMouse ? ui.ink : ui.inkDim }
+          MouseArea { id: pvHover; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                       onClicked: { if (parent.modelData[1] === "open") Quickshell.execDetached(["xdg-open", chat.preview]); chat.preview = "" } }
         }
       }

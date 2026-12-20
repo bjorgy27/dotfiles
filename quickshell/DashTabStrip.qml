@@ -53,6 +53,16 @@ Item {
         width: tabLabel.implicitWidth + metrics.spacingLarge * 2
         height: tabRow.height
 
+        // the Q panel's tab look (2026-12-19): a soft raised fill on the current tab, rounded at the top and sitting on
+        // the hairline under the sliding accent underline; a fainter one on hover
+        Rectangle {
+          anchors.fill: parent
+          anchors.bottomMargin: 1
+          topLeftRadius: metrics.radiusSmall + metrics.s(3); topRightRadius: metrics.radiusSmall + metrics.s(3)
+          color: tab.isCurrent ? Qt.rgba(1, 1, 1, 0.06) : tabMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.035) : "transparent"
+          Behavior on color { enabled: !Theme.fading; ColorAnimation { duration: Motion.std } }
+        }
+
         Row {
           id: tabLabel
           anchors.centerIn: parent
@@ -96,8 +106,8 @@ Item {
     height: Math.max(2, metrics.s(2))
     radius: height / 2
     color: Theme.colors.accent
-    x: target ? tabRow.x + target.x + metrics.spacingNormal : 0
-    width: target ? target.width - metrics.spacingNormal * 2 : 0
+    x: target ? tabRow.x + target.x : 0
+    width: target ? target.width : 0
     Behavior on x { NumberAnimation { duration: Motion.enter; easing.type: Motion.easeIn } }
     Behavior on width { NumberAnimation { duration: Motion.enter; easing.type: Motion.easeIn } }
   }

@@ -13,8 +13,12 @@ Column {
   property bool pending: false          // still streaming: cursor at the end
   property string lead: ""              // glyph before the first block (the dimmed, unspoken part)
   property color textColor: Theme.colors.textSecondary
-  property real fontPx: metrics.fontNormal
-  spacing: metrics.s(6)
+  property real fontPx: qm.fontNormal
+  property string fontFamily: Theme.fonts.mono    // prose; code always stays monospace
+  property color cardColor: Qt.rgba(Theme.colors.inset.r, Theme.colors.inset.g, Theme.colors.inset.b, 0.45)
+  property color cardBorder: Theme.colors.border
+  property color cardHead: Theme.colors.inset
+  spacing: qm.s(6)
 
   readonly property var shown: (blocks && blocks.length) ? blocks
                                : (pending || lead !== "" ? [{ kind: "rich", html: "", code: "", lang: "", open: false }] : [])
@@ -60,7 +64,7 @@ Column {
         id: ruleComp
         Item {
           width: blk.width
-          height: metrics.s(9)
+          height: qm.s(9)
           Rectangle { y: Math.floor(parent.height / 2); width: parent.width; height: 1; color: Theme.colors.border }
         }
       }
@@ -84,7 +88,7 @@ Column {
           selectionColor: Theme.colors.blue
           selectedTextColor: Theme.colors.panelDeep
           font.pixelSize: view.fontPx
-          font.family: Theme.fonts.mono
+          font.family: view.fontFamily
           onLinkActivated: link => { if (/^(https?:\/\/|mailto:)/i.test(link)) Qt.openUrlExternally(link) }
           HoverHandler { cursorShape: parent.hoveredLink ? Qt.PointingHandCursor : Qt.IBeamCursor }
         }
@@ -95,11 +99,11 @@ Column {
         Rectangle {
           id: card
           width: blk.width
-          height: head.height + codeText.implicitHeight + metrics.s(12)
-          radius: metrics.radiusNormal * 0.7
-          color: Qt.rgba(Theme.colors.inset.r, Theme.colors.inset.g, Theme.colors.inset.b, 0.45)
+          height: head.height + codeText.implicitHeight + qm.s(12)
+          radius: qm.radiusNormal * 0.7
+          color: view.cardColor
           border.width: 1
-          border.color: Theme.colors.border
+          border.color: view.cardBorder
           clip: true
           property bool copied: false
           Timer { id: copiedTimer; interval: 1500; onTriggered: card.copied = false }
@@ -121,30 +125,30 @@ Column {
           Item {
             id: head
             width: parent.width
-            height: metrics.s(22)
-            Rectangle { anchors.fill: parent; anchors.margins: 1; radius: card.radius; color: Theme.colors.inset; opacity: 0.6 }
+            height: qm.s(22)
+            Rectangle { anchors.fill: parent; anchors.margins: 1; radius: card.radius; color: view.cardHead; opacity: 0.6 }
             Text {
-              x: metrics.s(10)
+              x: qm.s(10)
               anchors.verticalCenter: parent.verticalCenter
               text: (blk.lang || "code") + (blk.open && view.pending ? "  ·  …" : "")
               color: view.hlColors ? view.hlColors.label : Theme.colors.textMuted
-              font.pixelSize: metrics.fontTiny
+              font.pixelSize: qm.fontTiny
               font.family: Theme.fonts.mono
             }
             Text {
               id: copyBtn
               anchors.right: parent.right
-              anchors.rightMargin: metrics.s(10)
+              anchors.rightMargin: qm.s(10)
               anchors.verticalCenter: parent.verticalCenter
               text: card.copied ? "󰄬 copied" : "󰆏 copy"
               color: !view.hlColors ? (card.copied ? Theme.colors.green : copyArea.containsMouse ? Theme.colors.textPrimary : Theme.colors.textMuted)
                      : card.copied ? view.hlColors.add : copyArea.containsMouse ? view.hlColors.fg : view.hlColors.label
-              font.pixelSize: metrics.fontTiny
+              font.pixelSize: qm.fontTiny
               font.family: Theme.fonts.mono
               MouseArea {
                 id: copyArea
                 anchors.fill: parent
-                anchors.margins: -metrics.s(4)
+                anchors.margins: -qm.s(4)
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
                 onClicked: {
@@ -157,9 +161,9 @@ Column {
           }
           TextEdit {
             id: codeText
-            x: metrics.s(10)
-            y: head.height + metrics.s(6)
-            width: parent.width - metrics.s(20)
+            x: qm.s(10)
+            y: head.height + qm.s(6)
+            width: parent.width - qm.s(20)
             // always rich text (pre-wrap keeps spaces, tabs and newlines and still wraps), so a block that turns
             // highlighted or plain never switches format under the layout
             text: '<div style="white-space:pre-wrap">' + (card.hl !== "" ? card.hl : Hl.esc(blk.code))
@@ -171,7 +175,7 @@ Column {
             color: view.hlColors ? view.hlColors.fg : Theme.colors.textPrimary
             selectionColor: Theme.colors.blue
             selectedTextColor: Theme.colors.panelDeep
-            font.pixelSize: metrics.fontSmall
+            font.pixelSize: qm.fontSmall
             font.family: Theme.fonts.mono
             tabStopDistance: font.pixelSize * 2.4
           }

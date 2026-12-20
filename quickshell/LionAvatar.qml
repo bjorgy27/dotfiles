@@ -34,12 +34,14 @@ Item {
   readonly property bool working: st === "transcribing" || (st === "thinking" && mood === "")
 
   // all eight of Beck's drawings get used (Beck, 2026-10-05): the profiles and the open-mouthed front one have moods too
-  readonly property var moodPose: ({ laugh: "laugh", point: "point", shrug: "shrug", yawn: "yawn", talk: "default",
+  // yawn with the cosmic set shows the cosmic talk pose (Beck, 2026-12-20: the old yawning drawings don't match it)
+  readonly property var moodPose: ({ laugh: "laugh", point: "point", shrug: "shrug", yawn: cosmic ? "default" : "yawn", talk: "default",
                                      smug: "side_default", gloat: "side_talk", eager: "front_talk",
                                      blush: "blush", think: "think", angry: "angry" })
   // the cosmic set (Beck's Cosmic-Lion-Poses, 2026-12-19): these poses show assets/lion/cosmic/<pose>.png (512 disc)
   // and cosmic/clear/<pose>.png (512 cut-out) as still drawings, no jaw or face rig (the rigs fit the old drawings).
-  // Poses not in the list (shrug, yawn) keep the old drawings and their rigs. cosmic: false brings the old set back.
+  // Shrug, not in the list, keeps its old drawing and rig; yawn shows the cosmic default (moodPose, the idle yawn and
+  // flashPoses skip the old yawning drawing while cosmic is on). cosmic: false brings the old set back.
   property bool cosmic: true
   readonly property var cosmicPoses: ["default", "point", "angry", "front_talk", "side_talk", "laugh", "blush", "think", "side_default"]
   function fromSet(p) { return cosmic && cosmicPoses.indexOf(p) >= 0 }
@@ -70,12 +72,13 @@ Item {
     }
     if (working) return "think"                       // decoding, or thinking before the reply's tag arrives
     if (st === "thinking") return moodPose[mood] || "think"
-    if (yawning) return "yawn"
+    if (yawning && !cosmic) return "yawn"             // cosmic set: the idle yawn keeps its timer, no yawning drawing
     if (resting || mood === "") return idleFlash || restPose
     return moodPose[mood] || "default"
   }
   property string idleFlash: ""
-  readonly property var flashPoses: ["laugh", "point", "shrug", "yawn", "side_default", "side_talk", "front_talk", "blush", "think"]
+  readonly property var flashPoses: ["laugh", "point", "shrug", "side_default", "side_talk", "front_talk", "blush", "think"]
+                                    .concat(cosmic ? [] : ["yawn"])
   Timer {
     id: flashClock
     running: lion.visible && lion.st === "idle" && (lion.resting || lion.mood === "")
@@ -117,19 +120,24 @@ Item {
 
   // framed: false (the corner lion) drops the ring, the comet and the margins and shows the lion cut out on transparent
   property bool framed: true
-  property color restColor: Theme.colors.border   // ring colour while idle (the chat drawer makes it gold)
+  property color restColor: Theme.colors.border   // ring colour while idle: the faint track (the chat drawer sets it)
   property real restOpacity: 0.6
+  // one accent for the live states (the chat drawer passes its wallpaper accent), speaking in the text tone
+  property color accentColor: Theme.colors.violet
+  property color speakColor: Theme.colors.blue
+  property color errorColor: Theme.colors.red
   readonly property color ringColor: {
     switch (st) {
-    case "listening":    return Theme.colors.teal;
-    case "transcribing": return Theme.colors.lavender;
-    case "thinking":     return Theme.colors.violet;
-    case "speaking":     return Theme.colors.blue;
-    case "error":        return Theme.colors.red;
+    case "listening":    return lion.accentColor;
+    case "transcribing": return lion.accentColor;
+    case "thinking":     return lion.accentColor;
+    case "speaking":     return lion.speakColor;
+    case "error":        return lion.errorColor;
     default:             return lion.restColor;
     }
   }
-  readonly property real ringW: Math.max(2, Math.round(width * 0.03))
+  readonly property real ringW: Math.max(2, Math.round(width * 0.03))        // the gap kept round the portrait
+  readonly property real ringStroke: Math.max(1.5, Math.round(width * 0.018)) // the ring's drawn line
   readonly property bool active: visible && width > 0 && (!Window.window || Window.window.visible)
 
   // ---- the jaw (the talking poses): one springy opening, 0 shut .. 1 wide, may overshoot. Target = speech level x a
@@ -721,67 +729,33 @@ Item {
     }
   }
 
-  // state ring: thin track in the state colour, brighter with the voice level
+  // state ring: one thin line. Idle and busy it is the faint track (the busy arc turns on it); listening it closes
+  // in the accent, speaking in the speaking tone, an error in red. No pulsing with the voice level.
   Rectangle {
     visible: lion.framed
     anchors.fill: parent
-    anchors.margins: lion.ringW / 2
+    anchors.margins: lion.ringStroke / 2
     radius: width / 2
     color: "transparent"
-    border.width: lion.ringW
-    border.color: lion.ringColor
-    opacity: lion.st === "idle" ? lion.restOpacity : sweep.visible ? 0.25 : 0.45 + (root.voiceLive ? root.voiceLevel * 0.55 : 0.2)
-    Behavior on border.color { ColorAnimation { duration: 250 } }
+    border.width: lion.ringStroke
+    border.color: sweep.visible ? lion.restColor : lion.ringColor
+    opacity: lion.st === "idle" ? lion.restOpacity : 1
+    Behavior on border.color { ColorAnimation { duration: 180 } }
   }
 
-  // thinking / transcribing: a galaxy comet sweeping round the ring, tail deep indigo through violet and
-  // magenta to a pink-white head, soft glow under it, star specks along it (painted once, rotated on the render thread)
-  Canvas {
+  // thinking / transcribing: the panel's one busy indicator (QBusyRing), a thin accent arc turning on the track
+  // (a static shape rotated on the render thread; stops when the portrait is hidden)
+  QBusyRing {
     id: sweep
     anchors.fill: parent
+    running: lion.framed
     opacity: lion.framed && (lion.working || lion.st === "thinking") ? 1 : 0
-    visible: opacity > 0
-    Behavior on opacity { NumberAnimation { duration: 300 } }
-    onWidthChanged: requestPaint()
-    // the mane's palette, tail -> head: [t, r, g, b]
-    readonly property var stops: [[0.00, 0.10, 0.06, 0.35], [0.30, 0.25, 0.12, 0.70], [0.55, 0.50, 0.20, 0.95],
-                                  [0.78, 0.82, 0.25, 0.85], [0.92, 1.00, 0.50, 0.85], [1.00, 1.00, 0.88, 0.97]]
-    function galaxy(t) {
-      for (let k = 1; k < stops.length; k++) {
-        let a = stops[k - 1], b = stops[k]
-        if (t <= b[0]) {
-          let u = (t - a[0]) / (b[0] - a[0])
-          return [a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u, a[3] + (b[3] - a[3]) * u]
-        }
-      }
-      return stops[stops.length - 1].slice(1)
-    }
-    onPaint: {
-      let ctx = getContext("2d")
-      ctx.reset()
-      if (width < lion.ringW * 6) return       // not laid out yet (panel closed): nothing to draw
-      let r = width / 2 - lion.ringW, cx = width / 2, cy = height / 2, n = 96, span = Math.PI * 1.35
-      ctx.lineCap = "butt"
-      // one flat arc, a single solid colour (glow pass and colour/alpha tail removed 2026-11-12)
-      ctx.strokeStyle = "#c58cff"
-      ctx.lineWidth = lion.ringW * 1.4
-      ctx.beginPath(); ctx.arc(cx, cy, r, -Math.PI / 2, -Math.PI / 2 + span, false); ctx.stroke()
-      // star specks along the arc, denser and brighter towards the head (fixed seed: identical every paint)
-      let seed = 7
-      function rnd() { seed = (seed * 16807) % 2147483647; return seed / 2147483647 }
-      for (let s = 0; s < 22; s++) {
-        let t = Math.pow(rnd(), 0.6), a = -Math.PI / 2 + span * t
-        let rr = r + (rnd() - 0.5) * lion.ringW * 1.6, sz = lion.ringW * (0.15 + rnd() * 0.25)
-        ctx.fillStyle = Qt.rgba(1, 0.96, 1, 0.35 + 0.65 * t * rnd())
-        ctx.beginPath(); ctx.arc(cx + rr * Math.cos(a), cy + rr * Math.sin(a), sz, 0, 2 * Math.PI); ctx.fill()
-      }
-      let head = -Math.PI / 2 + span, hx = cx + r * Math.cos(head), hy = cy + r * Math.sin(head)
-      ctx.fillStyle = Qt.rgba(1, 1, 1, 0.95)
-      ctx.beginPath(); ctx.arc(hx, hy, lion.ringW * 0.85, 0, 2 * Math.PI); ctx.fill()
-    }
-    RotationAnimator on rotation {
-      running: sweep.visible && lion.visible
-      from: 0; to: 360; duration: 1300; loops: Animation.Infinite
-    }
+    Behavior on opacity { NumberAnimation { duration: 180 } }
+    stroke: lion.ringStroke
+    span: 0.30
+    period: 1100
+    color: lion.accentColor
+    trackColor: "transparent"
+    animate: lion.visible && lion.active
   }
 }
