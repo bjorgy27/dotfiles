@@ -73,8 +73,8 @@ def openclaw_bin():
 
 
 # The gateway's session status -> the old task-ledger status the rest of this
-# file and q_pickup.py still speak. "killed" maps to cancelled: q_pickup stays
-# silent on those, as it did when Beck stopped an agent himself.
+# file and q_pickup.py still speak. "killed" maps to cancelled: q_pickup reports it as
+# stopped, unless a newer agent with the same label replaced it in the same conversation.
 SESSION_STATUS = {
     "running": "running",
     "queued": "queued",
@@ -84,6 +84,7 @@ SESSION_STATUS = {
     "killed": "cancelled",
 }
 SPAWN_GRACE_MS = 5 * 60 * 1000   # a session with no status yet this young is still starting
+DEAD_MS = 10 * 60 * 1000         # "running" with no live run and no activity this long: the run died silently
 
 
 def session_task(s, now_ms):
@@ -95,17 +96,26 @@ def session_task(s, now_ms):
     if not isinstance(key, str) or ":subagent:" not in key:
         return None
     created = as_ms(s.get("createdAt")) or as_ms(s.get("startedAt"))
-    if created is None or now_ms - created > MAX_AGE_MS:
-        return None
     started = as_ms(s.get("startedAt"))
+    # age by the latest run, not the session's birth: a child reused with followup rounds days after it
+    # was spawned is still news (2026-12-13: mount-two-level, created 12-03, its 12-13 round never reported)
+    if created is None or now_ms - (started or created) > MAX_AGE_MS:
+        return None
     ended = as_ms(s.get("endedAt"))
+    last = as_ms(s.get("lastActivityAt")) or as_ms(s.get("lastInteractionAt"))
     raw = s.get("status")
     if raw is None:
-        # never got a run: starting if young or active, otherwise it died at spawn
+        # never got a run: starting if young or active, otherwise it died at spawn (lost, so it is reported)
         live = s.get("hasActiveRun") or now_ms - created < SPAWN_GRACE_MS
-        status = "queued" if live else "cancelled"
+        status = "queued" if live else "lost"
         if not live:
             ended = ended or as_ms(s.get("updatedAt"))
+    elif (raw == "running" and not s.get("hasActiveRun") and not s.get("hasActiveSubagentRun")
+          and now_ms - (last or started or created) > DEAD_MS):
+        # the gateway still says running but no run is left and nothing has moved: a silent death
+        # (output cap, killed CLI, gateway restart mid-run). Reported as lost instead of hanging forever.
+        status = "lost"
+        ended = ended or last or started or created
     else:
         status = SESSION_STATUS.get(raw, raw)
     return {
@@ -121,8 +131,11 @@ def session_task(s, now_ms):
         "createdAt": created,
         "startedAt": started,
         "endedAt": ended,
-        "lastEventAt": as_ms(s.get("lastActivityAt")) or as_ms(s.get("lastInteractionAt")),
+        "lastEventAt": last,
+        "active": bool(s.get("hasActiveRun") or s.get("hasActiveSubagentRun")),
         "error": s.get("lastRunError") or "",
+        # the run a parent's `subagents cancel` names; q_pickup keeps a stop the panel ordered itself quiet
+        "runId": s.get("lastRunId") or "",
         "task": "",
         "progressSummary": "",
     }
